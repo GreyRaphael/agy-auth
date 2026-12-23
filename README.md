@@ -1,76 +1,120 @@
 # agy-auth
 
-面向 Google Antigravity CLI（`agy --hub`）的极简、便携（Portable）**单密码远程访问保护外壳**，使用 Go 单二进制实现，支持 **Windows 10+** 与 **Linux**。
+面向 Google Antigravity CLI（`agy --hub`）的极简、便携式（Portable）**单密码远程访问保护外壳**。使用 Go 单二进制零依赖实现，支持 **Windows 10+** 与 **Linux**。
 
-借鉴 [dsh-auth](https://github.com/GreyRaphael/dsh-auth) 的单密码登录、未设密默认拒绝（Fail-Closed）与跨重启持久会话思路：由 `agy-auth` 直接拉起并托管 `agy --hub`，自动捕获每次重启生成的随机 `#t=<token>` 并无感注入，使上游 **Caddy 只需写一行纯 `reverse_proxy`**。
+## 为什么需要 agy-auth？
 
-## 核心特性
+直接把 `agy --hub` 挂在反向代理后面对外访问，通常会遇到两个麻烦：
 
-- **单二进制 Portable**：`config.json`（可选）与 `state.json`（仅在设密后自动创建）默认存放在可执行文件同目录，拷走即用、不依赖运行时环境。
-- **接管 `agy --hub`、免抄 Token**：Windows 下通过 ConPTY + Job Object、Linux 下通过 PTY + 进程组托管 `agy --hub --hub-port <空闲端口>`，自动从输出捕获最新 `#t=<token>`（仅驻留内存，不写盘），重启后远程浏览器免重输密码、刷新自动衔接最新 Token。
-- **纯本机免密 + 未设密默认拒绝远程（Fail-Closed）**：
-  - 纯本机直连 `http://localhost:4400/`（无反代转发头）免密自动进入 Hub；
-  - 尚未设置远程密码前，**不内置任何默认密码**，所有远程请求一律拒绝（网页返回 `503`，API / WebSocket 返回 `403`）；
-  - 密码管理页 `http://localhost:4400/agy-auth/password` **严格仅限纯本机访问**，支持设置/修改远程密码、一键下线全部远程会话，以及清除密码以关闭远程访问。
-- **单密码远程登录（无用户名）**：远程访问自动跳转至 `/agy-auth/login` 输入单密码登录，支持 `scrypt` 密码哈希、HMAC-SHA256 签名 Cookie（`HttpOnly` / `SameSite=Lax` / 经 HTTPS 自动开启 `Secure`）、登录失败滑动窗口限速（60 秒内最多 5 次）、跨站 `POST` 拦截与未登录 WebSocket 拦截。
-- **Caddy 零特殊配置**：`agy-auth` 内部自动剥离 `X-Forwarded-*` 和自身 Cookie，并将 `Host` / `Origin` / `Referer` 改写为内部 `localhost:<hubPort>`，上游 Caddy 仅需一行普通 `reverse_proxy`。
+1. **反代兼容性问题**：`agy --hub` 严格校验 `Host`、`Origin` 及转发头，通过域名反代时容易直接触发 `401` / `403`；
+2. **动态 Token 维护成本**：每次重启 `agy --hub` 都会生成新的随机 `#t=<token>`，远程设备不得不重新复制登录链接。
+
+`agy-auth` 直接拉起并托管 `agy --hub`，提供了一层极简门禁：
+
+- **纯本机直连免密**：本机打开 `http://localhost:4400/` 直接进入 Hub，不弹密码框；
+- **未设密默认拒绝远程（Fail-Closed）**：不内置任何默认密码，未在本机设密前拒绝一切远程访问；
+- **单密码远程登录 + 跨重启无感续接**：远程只需输入一次密码登录，后台自动捕获并注入最新 `#t=<token>`，重启 `agy --hub` 后刷新即可继续使用；
+- **上游反代零特殊配置**：`agy-auth` 内部自动剥离 `X-Forwarded-*` 和认证 Cookie，并将 `Host` / `Origin` / `Referer` 改写为内部 `localhost:<hub_port>`，上游 Caddy / Nginx 只需标准反代配置。
+
+> 设计理念借鉴自 [dsh-auth](https://github.com/GreyRaphael/dsh-auth)。
+
+## 工作原理
+
+```text
+远程浏览器 ──HTTPS──▶ Caddy / Nginx（普通反代） ──▶ agy-auth (127.0.0.1:4400) ──▶ agy --hub (127.0.0.1:<随机空闲端口>)
+本机浏览器 ──────────────直连免密──────────────────▶ agy-auth (localhost:4400)
+```
 
 ## 快速开始
 
-### 1. 下载或编译（Windows & Linux）
+### 1. 获取可执行文件
 
-可直接从 [GitHub Releases](https://github.com/GreyRaphael/agy-auth/releases) 下载对应平台的预编译单文件，或在项目根目录自行交叉编译：
+方式 A：直接从 [GitHub Releases](https://github.com/GreyRaphael/agy-auth/releases) 下载对应平台单文件：
+- Windows (x86_64)：`agy-auth-windows-amd64.exe`
+- Linux (x86_64)：`agy-auth-linux-amd64`
+- Linux (ARM64)：`agy-auth-linux-arm64`
+
+方式 B：从源码自行交叉编译（需 Go 1.26+）：
 
 ```powershell
-# 在项目根目录一键交叉编译 windows/amd64、linux/amd64 与 linux/arm64
+# Windows PowerShell（输出到 dist/）
 .\scripts\build.ps1
 ```
 
-产物位于 `dist/`：
-- `dist/agy-auth-windows-amd64.exe`
-- `dist/agy-auth-linux-amd64`
-- `dist/agy-auth-linux-arm64`
+```bash
+# Linux / macOS
+go build -trimpath -o agy-auth .
+```
 
-### 2. 启动并在本机配置远程密码
+### 2. 启动并设置远程密码
 
-将可执行文件放到任意目录直接运行（`agy` 需在 `PATH` 中，或在 `config.json` / `--agy-bin` 指定路径）：
+将二进制放到任意目录运行（需保证 `agy` 在 `PATH` 中，或通过 `--agy-bin` / `config.json` 指定路径）：
 
 ```powershell
-# Windows（默认监听 127.0.0.1:4400，内部自动分配空闲端口启动 agy --hub）
+# Windows
 .\agy-auth-windows-amd64.exe
 
-# 需要透传参数给 agy --hub 时，写在 -- 之后：
+# Linux
+chmod +x ./agy-auth-linux-amd64
+./agy-auth-linux-amd64
+```
+
+如需向 `agy --hub` 透传额外参数，写在 `--` 之后即可：
+
+```powershell
 .\agy-auth-windows-amd64.exe -- --add-dir D:\MyProject
 ```
 
-启动后：
-- 本机访问 `http://localhost:4400/` 即可免密直接进入 Hub；
-- 此时远程访问默认关闭；如需开启远程访问，请在本机打开 `http://localhost:4400/agy-auth/password` 设置远程密码（8～128 位，包含大写字母、小写字母和数字），保存后会自动在同目录生成 `state.json`；
-- 后续忘记密码或需要更换密码时，直接在本机打开 `http://localhost:4400/agy-auth/password` 覆盖设置即可（旧的远程会话会自动全部失效）。
+启动后默认监听 `127.0.0.1:4400`：
+1. **本机使用**：直接打开 `http://localhost:4400/` 免密进入 Hub；
+2. **开启远程访问**：在本机打开 `http://localhost:4400/agy-auth/password`，设置远程访问密码（8～128 位，需同时包含大写字母、小写字母和数字）；保存后会在二进制同目录自动生成 `state.json`；
+3. **修改/清除密码或踢下线**：后续随时在本机打开 `http://localhost:4400/agy-auth/password` 即可更换密码、一键下线全部远程会话，或点击「清除密码关闭远程」（自动删除 `state.json` 并立即关闭远程访问）。
 
-### 3. 配合 `wstunnel` + VPS `Caddy` 暴露 HTTPS
+### 3. 配置 HTTPS 反向代理
 
-1. **本机 `wstunnel` 客户端**（仅绑定到服务器回环 `127.0.0.1`）：
-   ```text
-   -R tcp://127.0.0.1:4400:127.0.0.1:4400
-   ```
-   *(若有多台机器，分别映射到服务器 `127.0.0.1:4400`、`127.0.0.1:4401` 即可。)*
+> 若 `agy-auth` 运行在内网机器上，可先通过 SSH 反向隧道（`ssh -N -R 127.0.0.1:4400:127.0.0.1:4400 user@vps`）、`wstunnel`、`frp` 或 Tailscale 将本机 `127.0.0.1:4400` 映射到公网服务器的 `127.0.0.1:4400`。
 
-2. **VPS `/etc/caddy/Caddyfile`**：无需 `basic_auth`、无需 `/go`、无需改写 `Host`/`Origin`，只需标准一行反代：
-   ```caddyfile
-   import svc agy-hlwj 4400
-   import svc agy-ywj  4401
-   ```
-   *(等价于 `reverse_proxy 127.0.0.1:4400`)*
+**Caddy 示例（推荐）**：无需改写任何请求头，只需一行标准反代：
 
-3. **远程登录**：
-   - 浏览器打开 `https://agy-hlwj.gewei.fun:8443/`（或挂代理打开 `https://agy-hlwj.gewei.fun/`）；
-   - 输入在本机设置的密码，即可自动跳转并注入最新 Hub Token 进入界面；
-   - 如需临时关闭远程访问或强制全部远程端下线，在本机打开 `http://localhost:4400/agy-auth/password` 操作即可。
+```caddyfile
+agy.example.com {
+    reverse_proxy 127.0.0.1:4400
+}
+```
 
-## 可选配置文件（`config.json`）
+**Nginx 示例**：保留标准转发头并开启 WebSocket 支持即可：
 
-无需配置文件即可直接运行；如需自定义，可在可执行文件同目录创建 `config.json`（仅填写需要覆盖的字段即可）：
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name agy.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:4400;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+    }
+}
+```
+
+配置完成后，通过 `https://agy.example.com/` 访问会自动跳转到 `/agy-auth/login`，输入本机设置的密码即可进入 Hub。
+
+## 配置文件与命令行参数
+
+`agy-auth` 采用便携（Portable）设计：无需配置文件即可开箱运行，所有运行文件默认存放在**可执行文件同目录**（可用 `--data-dir` 覆盖）：
+
+- `config.json`：可选配置文件，需自定义时手动创建（只需写要覆盖的字段）
+- `state.json`：认证状态文件，在本机设置密码后自动创建（权限 `0600`），清除密码后自动删除
+
+配置优先级：**命令行参数 > `config.json` > 内置默认值**。
+
+### `config.json` 字段说明
 
 ```json
 {
@@ -82,24 +126,43 @@
 }
 ```
 
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `listen` | `string` | `"127.0.0.1:4400"` | `agy-auth` 对外监听地址（`host:port`）。强烈建议保持 `127.0.0.1`，由上游反代提供 HTTPS。 |
+| `hub_port` | `int` | `0` | 内部 `agy --hub` 监听端口（`0`～`65535`）。填 `0` 表示每次启动自动分配一个本机空闲端口。 |
+| `agy_bin` | `string` | `"agy"` | `agy` 可执行文件名或完整路径（当 `agy` 不在系统 `PATH` 中时可填写绝对路径）。 |
+| `agy_args` | `string[]` | `[]` | 启动 `agy --hub` 时附加的额外参数数组，例如 `["--add-dir", "/path/to/repo"]`；若同时通过命令行 `--` 传参，会追加在其后。 |
+| `session_ttl_days` | `int` | `7` | 远程浏览器登录态 Cookie 的有效天数（范围 `1`～`30` 天）。 |
+
 ### 命令行参数
 
 | 参数 | 说明 |
 | --- | --- |
-| `--listen <addr>` | 覆盖监听地址（默认 `127.0.0.1:4400`） |
-| `--hub-port <port>` | 覆盖内部 `agy --hub` 端口（默认 `0` 自动分配空闲端口） |
-| `--agy-bin <path>` | 覆盖 `agy` 可执行文件路径（默认 `agy`） |
-| `--data-dir <dir>` | 覆盖 `config.json` 与 `state.json` 存放目录（默认可执行文件同目录） |
-| `--version` | 显示版本信息 |
+| `--listen <addr>` | 覆盖 `listen` 监听地址 |
+| `--hub-port <port>` | 覆盖 `hub_port` 内部 Hub 端口 |
+| `--agy-bin <path>` | 覆盖 `agy_bin` 可执行文件路径 |
+| `--data-dir <dir>` | 指定 `config.json` 与 `state.json` 所在目录（默认二进制同目录） |
+| `--version` | 显示当前版本号并退出 |
 
-## 安全注意事项
+### 内置页面路由
 
-- 请始终让 `agy-auth` 监听在 `127.0.0.1`，并经由 **Caddy（HTTPS）** 等反向代理对外提供服务；**不要**直接把监听地址改为 `0.0.0.0` 裸露到局域网或公网。
-- 未设置远程密码时，远程访问默认处于关闭状态；若需要临时停用远程入口，可在本机密码管理页点击「清除密码并关闭远程访问」（或删除 `state.json` 并重启）。
+| 路径 | 访问范围 | 用途 |
+| --- | --- | --- |
+| `/agy-auth/password` | 仅纯本机（`localhost`） | 设置/修改远程密码、下线全部远程会话、清除密码并关闭远程访问 |
+| `/agy-auth/login` | 仅远程访问 | 单密码登录页（本机访问时自动跳回 `/`） |
+
+*(直接访问 `/agy-auth` 会自动分流：本机跳管理页，远程跳登录页。)*
+
+## 安全机制
+
+- **密码与会话**：`scrypt` 加盐哈希、HMAC-SHA256 无状态签名 Cookie（`HttpOnly`、`SameSite=Lax`，经 HTTPS 自动开启 `Secure`），状态文件原子写入（`0600`）。
+- **防滥用与隔离**：单 IP 滑动窗口防爆破限速（60 秒内最多 5 次失败）、跨站 `POST` 拦截、未登录 WebSocket 拦截；任何携带 `Forwarded` / `X-Forwarded-*` 转发头的请求均不会触发本机免密。
+- **反孤儿进程**：Windows 下基于 ConPTY + Kill-on-Close Job Object、Linux 下基于 PTY + 进程组托管子进程，`agy-auth` 退出或异常崩溃时自动清理 `agy --hub`。
+- **部署建议**：请始终让 `agy-auth` 仅监听 `127.0.0.1` 并通过 HTTPS 反向代理暴露，不要直接将端口绑定到 `0.0.0.0` 裸露到公网。
 
 ## 开发与测试
 
-```powershell
+```bash
 go vet ./...
 go test -v ./...
 ```
