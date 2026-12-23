@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"sync"
 	"syscall"
 	"time"
 
@@ -22,30 +21,30 @@ func startProcess(exePath string, args []string, opts Options) (*runningProc, er
 }
 
 func openLinuxPTY() (master, slave *os.File, err error) {
-	master, err = os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	masterFD, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, 0); err != nil {
-		_ = master.Close()
+	if err := unix.IoctlSetPointerInt(masterFD, unix.TIOCSPTLCK, 0); err != nil {
+		_ = unix.Close(masterFD)
 		return nil, nil, err
 	}
-	ptsNum, err := unix.IoctlGetInt(int(master.Fd()), unix.TIOCGPTN)
+	ptsNum, err := unix.IoctlGetInt(masterFD, unix.TIOCGPTN)
 	if err != nil {
-		_ = master.Close()
+		_ = unix.Close(masterFD)
 		return nil, nil, err
 	}
-	_ = unix.IoctlSetWinsize(int(master.Fd()), unix.TIOCSWINSZ, &unix.Winsize{
+	_ = unix.IoctlSetWinsize(masterFD, unix.TIOCSWINSZ, &unix.Winsize{
 		Row: 40,
 		Col: 180,
 	})
 	slavePath := fmt.Sprintf("/dev/pts/%d", ptsNum)
 	slave, err = os.OpenFile(slavePath, os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
-		_ = master.Close()
+		_ = unix.Close(masterFD)
 		return nil, nil, err
 	}
-	return master, slave, nil
+	return os.NewFile(uintptr(masterFD), "/dev/ptmx"), slave, nil
 }
 
 func startPTYProcessLinux(exePath string, args []string, opts Options) (*runningProc, error) {
@@ -71,54 +70,45 @@ func startPTYProcessLinux(exePath string, args []string, opts Options) (*running
 		_ = master.Close()
 		return nil, fmt.Errorf("start %s with PTY: %w", exePath, err)
 	}
-	// Parent closes slave fd immediately so reading master returns EOF/EIO when child exits.
+	// Parent closes slave fd immediately so reading master returns EIO/EOF as soon as the child group exits.
+	// scanStream owns closing master via defer rc.Close() to avoid concurrent Read/Close races.
 	_ = slave.Close()
 
 	pgid := cmd.Process.Pid
-	var closeMasterOnce sync.Once
-	closeMaster := func() {
-		closeMasterOnce.Do(func() {
-			_ = master.Close()
-		})
-	}
-
 	return &runningProc{
 		readers: []io.ReadCloser{master},
-		wait: func() error {
-			err := cmd.Wait()
-			closeMaster()
-			return err
-		},
+		wait:    cmd.Wait,
 		stop: func(done <-chan struct{}, timeout time.Duration) error {
-			err := stopUnixProcessGroup(pgid, done, timeout)
-			closeMaster()
-			return err
+			return stopUnixProcessGroup(pgid, done, timeout)
 		},
 	}, nil
 }
 
 func startPipeProcessUnix(exePath string, args []string, opts Options) (*runningProc, error) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+
 	cmd := exec.Command(exePath, args...)
 	if len(opts.Env) > 0 {
 		cmd.Env = opts.Env
 	}
+	cmd.Stdout = pw
+	cmd.Stderr = pw
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, err
-	}
 	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
 		return nil, fmt.Errorf("start %s: %w", exePath, err)
 	}
-	pgid := cmd.Process.Pid
+	// Parent closes write end immediately; scanStream owns closing read end pr so cmd.Wait never races with reads.
+	_ = pw.Close()
 
+	pgid := cmd.Process.Pid
 	return &runningProc{
-		readers: []io.ReadCloser{stdout, stderr},
+		readers: []io.ReadCloser{pr},
 		wait:    cmd.Wait,
 		stop: func(done <-chan struct{}, timeout time.Duration) error {
 			return stopUnixProcessGroup(pgid, done, timeout)

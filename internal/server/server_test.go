@@ -119,12 +119,15 @@ func TestFailClosedWhenUnconfiguredAndLocalOnlyAdmin(t *testing.T) {
 }
 
 func TestLoopbackDirectBypassAndTokenBridge(t *testing.T) {
+	var seenMu sync.Mutex
 	var seenHost, seenOrigin, seenCookie, seenXFF string
 	h, _, _, port := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		seenMu.Lock()
 		seenHost = r.Host
 		seenOrigin = r.Header.Get("Origin")
 		seenCookie = r.Header.Get("Cookie")
 		seenXFF = r.Header.Get("X-Forwarded-For")
+		seenMu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("hub-ok"))
 	})
@@ -162,22 +165,28 @@ func TestLoopbackDirectBypassAndTokenBridge(t *testing.T) {
 	if recProxy.Code != http.StatusOK || recProxy.Body.String() != "hub-ok" {
 		t.Fatalf("expected proxied hub-ok, got %d %q", recProxy.Code, recProxy.Body.String())
 	}
-	if seenHost != fmt.Sprintf("localhost:%d", port) || seenOrigin != fmt.Sprintf("http://localhost:%d", port) {
-		t.Fatalf("unexpected rewritten headers: host=%q origin=%q", seenHost, seenOrigin)
+	seenMu.Lock()
+	gotHost, gotOrigin, gotCookie, gotXFF := seenHost, seenOrigin, seenCookie, seenXFF
+	seenMu.Unlock()
+	if gotHost != fmt.Sprintf("localhost:%d", port) || gotOrigin != fmt.Sprintf("http://localhost:%d", port) {
+		t.Fatalf("unexpected rewritten headers: host=%q origin=%q", gotHost, gotOrigin)
 	}
-	if seenCookie != "ls_csrf=keepme" || seenXFF != "" {
-		t.Fatalf("expected agy cookies and XFF stripped, got cookie=%q xff=%q", seenCookie, seenXFF)
+	if gotCookie != "ls_csrf=keepme" || gotXFF != "" {
+		t.Fatalf("expected agy cookies and XFF stripped, got cookie=%q xff=%q", gotCookie, gotXFF)
 	}
 }
 
 func TestLocalSetPasswordRemoteLoginProxyAndClear(t *testing.T) {
+	var seenMu sync.Mutex
 	var seenHost, seenOrigin, seenReferer, seenXFP, seenCookie string
 	h, _, mh, port := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		seenMu.Lock()
 		seenHost = r.Host
 		seenOrigin = r.Header.Get("Origin")
 		seenReferer = r.Header.Get("Referer")
 		seenXFP = r.Header.Get("X-Forwarded-Proto")
 		seenCookie = r.Header.Get("Cookie")
+		seenMu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("backend-ok"))
 	})
@@ -240,12 +249,15 @@ func TestLocalSetPasswordRemoteLoginProxyAndClear(t *testing.T) {
 	if recAuth.Code != http.StatusOK || recAuth.Body.String() != "backend-ok" {
 		t.Fatalf("expected proxied backend-ok, got %d %q", recAuth.Code, recAuth.Body.String())
 	}
-	if seenHost != fmt.Sprintf("localhost:%d", port) ||
-		seenOrigin != fmt.Sprintf("http://localhost:%d", port) ||
-		seenReferer != fmt.Sprintf("http://localhost:%d/", port) ||
-		seenXFP != "" || seenCookie != "hub_csrf=abc" {
+	seenMu.Lock()
+	gotHost, gotOrigin, gotReferer, gotXFP, gotCookie := seenHost, seenOrigin, seenReferer, seenXFP, seenCookie
+	seenMu.Unlock()
+	if gotHost != fmt.Sprintf("localhost:%d", port) ||
+		gotOrigin != fmt.Sprintf("http://localhost:%d", port) ||
+		gotReferer != fmt.Sprintf("http://localhost:%d/", port) ||
+		gotXFP != "" || gotCookie != "hub_csrf=abc" {
 		t.Fatalf("unexpected backend headers: host=%q origin=%q ref=%q xfp=%q cookie=%q",
-			seenHost, seenOrigin, seenReferer, seenXFP, seenCookie)
+			gotHost, gotOrigin, gotReferer, gotXFP, gotCookie)
 	}
 
 	// 5. After hub restart (new BootID), existing session cookie re-syncs automatically via /agy-auth/enter.

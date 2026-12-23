@@ -186,10 +186,7 @@ func (r *Runner) scanStream(rc io.ReadCloser, wg *sync.WaitGroup) {
 			r.writeLine(clean)
 		}
 		if port, token, ok := ExtractToken(clean); ok {
-			first := r.setToken(port, token)
-			if first {
-				r.writeLine(fmt.Sprintf("[agy-auth] 已捕获 agy --hub Token（内部端口 %d），服务已就绪。", port))
-			}
+			r.setToken(port, token)
 		}
 	}
 }
@@ -200,7 +197,7 @@ func (r *Runner) writeLine(line string) {
 	_, _ = io.WriteString(r.out, line+"\n")
 }
 
-func (r *Runner) setToken(port int, token string) bool {
+func (r *Runner) setToken(port int, token string) {
 	r.mu.Lock()
 	wasReady := r.snapshot.Ready
 	if port > 0 {
@@ -215,10 +212,9 @@ func (r *Runner) setToken(port int, token string) bool {
 	r.mu.Unlock()
 
 	if !wasReady {
+		r.writeLine(fmt.Sprintf("[agy-auth] 已捕获 agy --hub Token（内部端口 %d），服务已就绪。", port))
 		close(r.readyCh)
-		return true
 	}
-	return false
 }
 
 // State returns the latest hub port, token, bootID, and readiness flag.
