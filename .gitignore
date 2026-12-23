@@ -1,0 +1,15 @@
+# Binaries
+agy-auth
+agy-auth.exe
+/dist/
+
+# Portable runtime config & secrets
+config.json
+state.json
+*.tmp
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
