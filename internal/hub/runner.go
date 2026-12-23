@@ -13,12 +13,14 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 var (
-	ansiRE  = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+	oscRE   = regexp.MustCompile(`\x1b\][^\a\x1b]*(?:\a|\x1b\\)`)
+	csiRE   = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 	tokenRE = regexp.MustCompile(`(?i)https?://(?:localhost|127\.0\.0\.1):(\d+)/?#t=([A-Za-z0-9_-]+)`)
 )
 
@@ -30,8 +32,9 @@ type Options struct {
 	WorkDir   string
 	Env       []string
 	Output    io.Writer
-	// OverrideArgs, when non-nil, replaces the default `["--hub", "--hub-port", ...]`
-	// arguments (used by unit tests with a helper process).
+	// UsePipe forces standard stdout/stderr pipes instead of PTY/ConPTY (used in unit tests).
+	UsePipe bool
+	// OverrideArgs, when non-nil, replaces the default `["--hub", "--hub-port", ...]` arguments.
 	OverrideArgs func(hubPort int) []string
 }
 
@@ -43,8 +46,14 @@ type Snapshot struct {
 	Ready  bool
 }
 
+type runningProc struct {
+	readers []io.ReadCloser
+	wait    func() error
+	stop    func(done <-chan struct{}, timeout time.Duration) error
+}
+
 // Runner owns the lifecycle of a single `agy --hub` child process and extracts
-// its runtime `#t=<token>` from stdout/stderr without persisting it to disk.
+// its runtime `#t=<token>` from PTY/console output without persisting it to disk.
 type Runner struct {
 	opts Options
 
@@ -54,10 +63,9 @@ type Runner struct {
 	doneCh   chan struct{}
 	waitErr  error
 
-	cmd    *exec.Cmd
-	handle procHandle
-	outMu  sync.Mutex
-	out    io.Writer
+	proc  *runningProc
+	outMu sync.Mutex
+	out   io.Writer
 }
 
 // NewRunner constructs a Runner. Call Start before querying State or WaitReady.
@@ -85,9 +93,16 @@ func PickFreePort() (int, error) {
 	return port, nil
 }
 
-// ExtractToken strips ANSI escape codes and extracts (port, token) from an `agy --hub` log line.
+// StripANSI removes OSC and CSI terminal escape sequences from PTY/ConPTY output.
+func StripANSI(s string) string {
+	s = oscRE.ReplaceAllString(s, "")
+	s = csiRE.ReplaceAllString(s, "")
+	return s
+}
+
+// ExtractToken strips terminal escape codes and extracts (port, token) from an `agy --hub` log line.
 func ExtractToken(line string) (int, string, bool) {
-	clean := ansiRE.ReplaceAllString(line, "")
+	clean := StripANSI(line)
 	m := tokenRE.FindStringSubmatch(clean)
 	if len(m) != 3 {
 		return 0, "", false
@@ -125,24 +140,6 @@ func (r *Runner) Start() error {
 		args = append(args, r.opts.ExtraArgs...)
 	}
 
-	cmd := exec.Command(r.opts.Binary, args...)
-	if r.opts.WorkDir != "" {
-		cmd.Dir = r.opts.WorkDir
-	}
-	if len(r.opts.Env) > 0 {
-		cmd.Env = r.opts.Env
-	}
-	prepareCmd(cmd)
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("create stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("create stderr pipe: %w", err)
-	}
-
 	r.mu.Lock()
 	r.snapshot = Snapshot{
 		Port:   port,
@@ -150,29 +147,28 @@ func (r *Runner) Start() error {
 	}
 	r.mu.Unlock()
 
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start %s: %w", r.opts.Binary, err)
-	}
-	r.cmd = cmd
-
-	handle, err := attachChildProcess(cmd)
+	exePath, err := exec.LookPath(r.opts.Binary)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return fmt.Errorf("attach process supervisor: %w", err)
+		return fmt.Errorf("find %s: %w", r.opts.Binary, err)
 	}
-	r.handle = handle
+
+	proc, err := startProcess(exePath, args, r.opts)
+	if err != nil {
+		return err
+	}
+	r.proc = proc
 
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go r.scanStream(stdout, &wg)
-	go r.scanStream(stderr, &wg)
+	wg.Add(len(proc.readers))
+	for _, rc := range proc.readers {
+		go r.scanStream(rc, &wg)
+	}
 
 	go func() {
+		waitErr := proc.wait()
 		wg.Wait()
-		err := cmd.Wait()
 		r.mu.Lock()
-		r.waitErr = err
+		r.waitErr = waitErr
 		r.mu.Unlock()
 		close(r.doneCh)
 	}()
@@ -182,13 +178,21 @@ func (r *Runner) Start() error {
 
 func (r *Runner) scanStream(rc io.ReadCloser, wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer rc.Close()
+
 	scanner := bufio.NewScanner(rc)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		line := scanner.Text()
-		r.writeLine(line)
-		if port, token, ok := ExtractToken(line); ok {
-			r.setToken(port, token)
+		raw := scanner.Text()
+		clean := strings.TrimRight(StripANSI(raw), "\r")
+		if strings.TrimSpace(clean) != "" {
+			r.writeLine(clean)
+		}
+		if port, token, ok := ExtractToken(clean); ok {
+			first := r.setToken(port, token)
+			if first {
+				r.writeLine(fmt.Sprintf("[agy-auth] 已捕获 agy --hub Token（内部端口 %d），服务已就绪。", port))
+			}
 		}
 	}
 }
@@ -199,7 +203,7 @@ func (r *Runner) writeLine(line string) {
 	_, _ = io.WriteString(r.out, line+"\n")
 }
 
-func (r *Runner) setToken(port int, token string) {
+func (r *Runner) setToken(port int, token string) bool {
 	r.mu.Lock()
 	wasReady := r.snapshot.Ready
 	if port > 0 {
@@ -215,7 +219,9 @@ func (r *Runner) setToken(port int, token string) {
 
 	if !wasReady {
 		close(r.readyCh)
+		return true
 	}
+	return false
 }
 
 // State returns the latest hub port, token, bootID, and readiness flag.
@@ -237,7 +243,7 @@ func (r *Runner) WaitReady(ctx context.Context) (Snapshot, error) {
 	}
 }
 
-// Done is closed once the managed child process has exited and its pipes drained.
+// Done is closed once the managed child process has exited and its output drained.
 func (r *Runner) Done() <-chan struct{} {
 	return r.doneCh
 }
@@ -254,8 +260,8 @@ func (r *Runner) Err() error {
 
 // Stop terminates the managed `agy --hub` process tree and waits up to timeout.
 func (r *Runner) Stop(timeout time.Duration) error {
-	if r.cmd == nil || r.cmd.Process == nil {
+	if r.proc == nil {
 		return nil
 	}
-	return r.handle.stop(r.doneCh, timeout)
+	return r.proc.stop(r.doneCh, timeout)
 }

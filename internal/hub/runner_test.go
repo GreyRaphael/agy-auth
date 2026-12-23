@@ -31,6 +31,13 @@ func TestExtractToken(t *testing.T) {
 			ok:    true,
 		},
 		{
+			// Exact ConPTY line observed from agy.exe (CSI + OSC sequences + trailing erase)
+			line:  "\x1b]0;D:\\Dev\\cpp_dev\\bin\\agy.exe\a  ➜  Open in your browser:  http://localhost:44327/#t=4936d41c06d9e3ade140fecd5a9de5ec\x1b[51X\r",
+			port:  44327,
+			token: "4936d41c06d9e3ade140fecd5a9de5ec",
+			ok:    true,
+		},
+		{
 			line:  "Listening on http://localhost:4400",
 			ok:    false,
 		},
@@ -75,55 +82,59 @@ func TestHelperHubProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestRunnerLifecycleAndTokenCapture(t *testing.T) {
-	var out bytes.Buffer
-	runner := NewRunner(Options{
-		Binary: os.Args[0],
-		Output: &out,
-		Env:    append(os.Environ(), "AGY_AUTH_TEST_HELPER=1"),
-		OverrideArgs: func(hubPort int) []string {
-			// Pass chosen port via extra env isn't needed if we print fixed or pass arg;
-			// set env before start via test-only arg isn't parsed by go test, so let helper
-			// read AGY_AUTH_TEST_PORT or accept default; verify ExtractToken updates Port.
-			return []string{"-test.run=^TestHelperHubProcess$"}
-		},
-	})
+func TestRunnerLifecyclePipeAndPTY(t *testing.T) {
+	for _, usePipe := range []bool{true, false} {
+		name := "pty"
+		if usePipe {
+			name = "pipe"
+		}
+		t.Run(name, func(t *testing.T) {
+			freePort, err := PickFreePort()
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	// Pick a free port explicitly so we can pass it via env to the helper.
-	freePort, err := PickFreePort()
-	if err != nil {
-		t.Fatal(err)
-	}
-	runner.opts.HubPort = freePort
-	runner.opts.Env = append(runner.opts.Env, "AGY_AUTH_TEST_PORT="+strconv.Itoa(freePort))
+			var out bytes.Buffer
+			runner := NewRunner(Options{
+				Binary:  os.Args[0],
+				HubPort: freePort,
+				Output:  &out,
+				UsePipe: usePipe,
+				Env:     append(os.Environ(), "AGY_AUTH_TEST_HELPER=1", "AGY_AUTH_TEST_PORT="+strconv.Itoa(freePort)),
+				OverrideArgs: func(hubPort int) []string {
+					return []string{"-test.run=^TestHelperHubProcess$"}
+				},
+			})
 
-	if err := runner.Start(); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer func() {
-		_ = runner.Stop(3 * time.Second)
-	}()
+			if err := runner.Start(); err != nil {
+				t.Fatalf("Start failed: %v", err)
+			}
+			defer func() {
+				_ = runner.Stop(3 * time.Second)
+			}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
 
-	snap, err := runner.WaitReady(ctx)
-	if err != nil {
-		t.Fatalf("WaitReady failed: %v (output=%q)", err, out.String())
-	}
-	if !snap.Ready || snap.Port != freePort || snap.Token != "deadbeef00112233445566778899aabb" || snap.BootID == "" {
-		t.Fatalf("unexpected snapshot: %+v", snap)
-	}
-	if !strings.Contains(out.String(), "Open in your browser:") {
-		t.Fatalf("expected child stdout forwarded to Output, got: %q", out.String())
-	}
+			snap, err := runner.WaitReady(ctx)
+			if err != nil {
+				t.Fatalf("WaitReady failed: %v (output=%q)", err, out.String())
+			}
+			if !snap.Ready || snap.Port != freePort || snap.Token != "deadbeef00112233445566778899aabb" || snap.BootID == "" {
+				t.Fatalf("unexpected snapshot: %+v", snap)
+			}
+			if !strings.Contains(out.String(), "Open in your browser:") {
+				t.Fatalf("expected child output forwarded to Output, got: %q", out.String())
+			}
 
-	if err := runner.Stop(3 * time.Second); err != nil {
-		t.Fatalf("Stop failed: %v", err)
-	}
-	select {
-	case <-runner.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected Done channel to close after Stop")
+			if err := runner.Stop(3 * time.Second); err != nil {
+				t.Fatalf("Stop failed: %v", err)
+			}
+			select {
+			case <-runner.Done():
+			case <-time.After(3 * time.Second):
+				t.Fatal("expected Done channel to close after Stop")
+			}
+		})
 	}
 }
