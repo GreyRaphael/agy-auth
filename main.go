@@ -159,7 +159,7 @@ func printBanner(cfg config.Config, cfgPath, statePath, listenPort string, hubPo
 	fmt.Printf("agy-auth %s 已启动\n", version)
 	fmt.Printf("对外监听:   http://%s\n", cfg.Listen)
 	fmt.Printf("本机直连:   http://localhost:%s/ (纯本机免密)\n", listenPort)
-	fmt.Printf("密码管理:   http://localhost:%s/_agy_auth/password (仅本机可访问)\n", listenPort)
+	fmt.Printf("密码管理:   http://localhost:%s/agy-auth/password (仅本机可访问)\n", listenPort)
 	fmt.Printf("内部 Hub:   http://127.0.0.1:%d (由 agy-auth 托管)\n", hubPort)
 	fmt.Printf("便携目录:   %s\n", filepath.Dir(statePath))
 	if _, err := os.Stat(cfgPath); err == nil {

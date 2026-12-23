@@ -11,8 +11,8 @@
 - **纯本机免密 + 未设密默认拒绝远程（Fail-Closed）**：
   - 纯本机直连 `http://localhost:4400/`（无反代转发头）免密自动进入 Hub；
   - 尚未设置远程密码前，**不内置任何默认密码**，所有远程请求一律拒绝（网页返回 `503`，API / WebSocket 返回 `403`）；
-  - 密码管理页 `http://localhost:4400/_agy_auth/password` **严格仅限纯本机访问**，支持设置/修改远程密码、一键下线全部远程会话，以及清除密码以关闭远程访问。
-- **单密码远程登录（无用户名）**：远程访问自动跳转至 `/_agy_auth/login` 输入单密码登录，支持 `scrypt` 密码哈希、HMAC-SHA256 签名 Cookie（`HttpOnly` / `SameSite=Lax` / 经 HTTPS 自动开启 `Secure`）、登录失败滑动窗口限速（60 秒内最多 5 次）、跨站 `POST` 拦截与未登录 WebSocket 拦截。
+  - 密码管理页 `http://localhost:4400/agy-auth/password` **严格仅限纯本机访问**，支持设置/修改远程密码、一键下线全部远程会话，以及清除密码以关闭远程访问。
+- **单密码远程登录（无用户名）**：远程访问自动跳转至 `/agy-auth/login` 输入单密码登录，支持 `scrypt` 密码哈希、HMAC-SHA256 签名 Cookie（`HttpOnly` / `SameSite=Lax` / 经 HTTPS 自动开启 `Secure`）、登录失败滑动窗口限速（60 秒内最多 5 次）、跨站 `POST` 拦截与未登录 WebSocket 拦截。
 - **Caddy 零特殊配置**：`agy-auth` 内部自动剥离 `X-Forwarded-*` 和自身 Cookie，并将 `Host` / `Origin` / `Referer` 改写为内部 `localhost:<hubPort>`，上游 Caddy 仅需一行普通 `reverse_proxy`。
 
 ## 快速开始
@@ -42,8 +42,8 @@
 
 启动后：
 - 本机访问 `http://localhost:4400/` 即可免密直接进入 Hub；
-- 此时远程访问默认关闭；如需开启远程访问，请在本机打开 `http://localhost:4400/_agy_auth/password` 设置远程密码（8～128 位，包含大写字母、小写字母和数字），保存后会自动在同目录生成 `state.json`；
-- 后续忘记密码或需要更换密码时，直接在本机打开 `http://localhost:4400/_agy_auth/password` 覆盖设置即可（旧的远程会话会自动全部失效）。
+- 此时远程访问默认关闭；如需开启远程访问，请在本机打开 `http://localhost:4400/agy-auth/password` 设置远程密码（8～128 位，包含大写字母、小写字母和数字），保存后会自动在同目录生成 `state.json`；
+- 后续忘记密码或需要更换密码时，直接在本机打开 `http://localhost:4400/agy-auth/password` 覆盖设置即可（旧的远程会话会自动全部失效）。
 
 ### 3. 配合 `wstunnel` + VPS `Caddy` 暴露 HTTPS
 
@@ -63,7 +63,7 @@
 3. **远程登录**：
    - 浏览器打开 `https://agy-hlwj.gewei.fun:8443/`（或挂代理打开 `https://agy-hlwj.gewei.fun/`）；
    - 输入在本机设置的密码，即可自动跳转并注入最新 Hub Token 进入界面；
-   - 如需临时关闭远程访问或强制全部远程端下线，在本机打开 `http://localhost:4400/_agy_auth/password` 操作即可。
+   - 如需临时关闭远程访问或强制全部远程端下线，在本机打开 `http://localhost:4400/agy-auth/password` 操作即可。
 
 ## 可选配置文件（`config.json`）
 

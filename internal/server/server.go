@@ -16,13 +16,13 @@ import (
 )
 
 const (
-	authPrefix      = "/_agy_auth"
-	loginPath       = "/_agy_auth/login"
-	passwordPath    = "/_agy_auth/password"
-	enterPath       = "/_agy_auth/enter"
-	logoutPath      = "/_agy_auth/logout"
-	revokePath      = "/_agy_auth/revoke"
-	clearPath       = "/_agy_auth/clear"
+	authPrefix      = "/agy-auth"
+	loginPath       = "/agy-auth/login"
+	passwordPath    = "/agy-auth/password"
+	enterPath       = "/agy-auth/enter"
+	logoutPath      = "/agy-auth/logout"
+	revokePath      = "/agy-auth/revoke"
+	clearPath       = "/agy-auth/clear"
 	sessionCookie   = "agy_auth"
 	bootCookie      = "agy_boot"
 	maxFormBodySize = 8 * 1024
@@ -163,7 +163,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Redirect top-level page loads through /_agy_auth/enter when BootID hasn't synced yet,
+	// Redirect top-level page loads through /agy-auth/enter when BootID hasn't synced yet,
 	// so location.replace("/#t=...") triggers a full document navigation instead of a hash-only change.
 	if r.Method == http.MethodGet && isHTMLNavigation(r) && !isUpgradeRequest(r) {
 		if c, err := r.Cookie(bootCookie); err != nil || c.Value != snap.BootID {

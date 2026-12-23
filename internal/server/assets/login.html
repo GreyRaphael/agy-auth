@@ -12,7 +12,7 @@
   <h1>agy-auth 远程登录</h1>
   <div class="host">{{.Host}}</div>
   {{if .Error}}<div class="alert alert-danger" role="alert">{{.Error}}</div>{{end}}
-  <form method="post" action="/_agy_auth/login">
+  <form method="post" action="/agy-auth/login">
     <input type="hidden" name="next" value="{{.Next}}">
     <label for="password">访问密码</label>
     <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
