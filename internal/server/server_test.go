@@ -46,7 +46,7 @@ func newTestEnv(t *testing.T, backendHandler http.HandlerFunc) (*Handler, *auth.
 		t.Fatal(err)
 	}
 	cfg := config.Default()
-	limiter := auth.NewRateLimiter(cfg.RateLimitMaxFailures, time.Duration(cfg.RateLimitWindowSeconds)*time.Second)
+	limiter := auth.NewRateLimiter(5, 60*time.Second)
 	mh := &mockHub{
 		snap: hub.Snapshot{
 			Port:   port,

@@ -455,25 +455,15 @@ func (h *Handler) hasValidSession(r *http.Request) bool {
 }
 
 func (h *Handler) shouldUseSecureCookie(r *http.Request) bool {
-	switch h.cfg.CookieSecure {
-	case config.CookieSecureAlways:
+	if r.TLS != nil {
 		return true
-	case config.CookieSecureNever:
-		return false
-	default:
-		if r.TLS != nil {
-			return true
-		}
-		xfp := r.Header.Get("X-Forwarded-Proto")
-		first := strings.TrimSpace(strings.Split(xfp, ",")[0])
-		return strings.EqualFold(first, "https")
 	}
+	xfp := r.Header.Get("X-Forwarded-Proto")
+	first := strings.TrimSpace(strings.Split(xfp, ",")[0])
+	return strings.EqualFold(first, "https")
 }
 
 func (h *Handler) isLocalBypass(r *http.Request) bool {
-	if h.cfg.RequireAuthLocal {
-		return false
-	}
 	return IsPureLoopback(r)
 }
 
