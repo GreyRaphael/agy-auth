@@ -2,11 +2,9 @@ package server
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"path"
 	"strings"
 	"time"
 
@@ -20,7 +18,6 @@ const (
 	loginPath       = "/agy-auth/login"
 	passwordPath    = "/agy-auth/password"
 	enterPath       = "/agy-auth/enter"
-	logoutPath      = "/agy-auth/logout"
 	revokePath      = "/agy-auth/revoke"
 	clearPath       = "/agy-auth/clear"
 	sessionCookie   = "agy_auth"
@@ -88,31 +85,15 @@ func (h *Handler) rewriteProxyRequest(pr *httputil.ProxyRequest) {
 	stripAuthCookies(pr.Out)
 }
 
-func stripAuthCookies(req *http.Request) {
-	raw := req.Header.Values("Cookie")
-	if len(raw) == 0 {
-		return
-	}
-	var kept []string
-	for _, header := range raw {
-		for _, part := range strings.Split(header, ";") {
-			trimmed := strings.TrimSpace(part)
-			name, _, ok := strings.Cut(trimmed, "=")
-			if !ok || name == sessionCookie || name == bootCookie {
-				continue
-			}
-			kept = append(kept, trimmed)
-		}
-	}
-	if len(kept) == 0 {
-		req.Header.Del("Cookie")
-	} else {
-		req.Header.Set("Cookie", strings.Join(kept, "; "))
-	}
-}
-
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
+	case authPrefix, authPrefix + "/":
+		if IsPureLoopback(r) {
+			redirect(w, passwordPath)
+		} else {
+			redirect(w, loginPath)
+		}
+		return
 	case loginPath:
 		h.handleLogin(w, r)
 		return
@@ -122,14 +103,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case enterPath:
 		h.handleEnter(w, r)
 		return
-	case logoutPath:
-		h.handleLogout(w, r)
-		return
 	case revokePath:
 		h.handleRevoke(w, r)
 		return
 	case clearPath:
 		h.handleClear(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, authPrefix+"/") {
+		writeText(w, http.StatusNotFound, "not found")
 		return
 	}
 
@@ -319,30 +301,8 @@ func (h *Handler) handleEnter(w http.ResponseWriter, r *http.Request) {
 	writeHTML(w, http.StatusOK, renderEnterHTML(sanitizeNext(r.URL.Query().Get("next")), snap.Token))
 }
 
-func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeText(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if isCrossSitePost(r) {
-		writeText(w, http.StatusForbidden, "forbidden cross-site request")
-		return
-	}
-	h.clearCookies(w, r)
-	redirect(w, loginPath)
-}
-
 func (h *Handler) handleRevoke(w http.ResponseWriter, r *http.Request) {
-	if !IsPureLoopback(r) {
-		writeText(w, http.StatusForbidden, "password management is only available on localhost")
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeText(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if isCrossSitePost(r) {
-		writeText(w, http.StatusForbidden, "forbidden cross-site request")
+	if !requireLocalPost(w, r) {
 		return
 	}
 	if err := h.store.RevokeSessions(); err != nil {
@@ -353,16 +313,7 @@ func (h *Handler) handleRevoke(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleClear(w http.ResponseWriter, r *http.Request) {
-	if !IsPureLoopback(r) {
-		writeText(w, http.StatusForbidden, "password management is only available on localhost")
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeText(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if isCrossSitePost(r) {
-		writeText(w, http.StatusForbidden, "forbidden cross-site request")
+	if !requireLocalPost(w, r) {
 		return
 	}
 	if err := h.store.ClearPassword(); err != nil {
@@ -412,187 +363,10 @@ func (h *Handler) setSessionCookie(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) clearCookies(w http.ResponseWriter, r *http.Request) {
-	secure := shouldUseSecureCookie(r)
-	for _, name := range []string{sessionCookie, bootCookie} {
-		http.SetCookie(w, &http.Cookie{
-			Name:     name,
-			Value:    "",
-			Path:     "/",
-			MaxAge:   -1,
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			Secure:   secure,
-		})
-	}
-}
-
 func (h *Handler) hasValidSession(r *http.Request) bool {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
 		return false
 	}
 	return h.store.VerifySession(c.Value, h.now())
-}
-
-func shouldUseSecureCookie(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	xfp := r.Header.Get("X-Forwarded-Proto")
-	first := strings.TrimSpace(strings.Split(xfp, ",")[0])
-	return strings.EqualFold(first, "https")
-}
-
-// IsPureLoopback returns true only when the TCP peer, Host header, and absence of
-// remote proxy forwarding headers all indicate a direct local browser request.
-func IsPureLoopback(r *http.Request) bool {
-	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		remoteHost = r.RemoteAddr
-	}
-	ip := net.ParseIP(strings.Trim(remoteHost, "[]"))
-	if ip == nil || !ip.IsLoopback() {
-		return false
-	}
-	if !isLoopbackAuthority(r.Host) {
-		return false
-	}
-	if r.Header.Get("Forwarded") != "" || r.Header.Get("X-Forwarded-Proto") != "" {
-		return false
-	}
-	if xfh := r.Header.Get("X-Forwarded-Host"); xfh != "" {
-		for _, part := range strings.Split(xfh, ",") {
-			if !isLoopbackAuthority(part) {
-				return false
-			}
-		}
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		for _, part := range strings.Split(xff, ",") {
-			addr := net.ParseIP(strings.TrimSpace(part))
-			if addr == nil || !addr.IsLoopback() {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func isLoopbackAuthority(authority string) bool {
-	trimmed := strings.TrimSpace(authority)
-	if trimmed == "" {
-		return false
-	}
-	host := trimmed
-	if h, _, err := net.SplitHostPort(trimmed); err == nil {
-		host = h
-	} else {
-		host = strings.Trim(trimmed, "[]")
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func isCrossSitePost(r *http.Request) bool {
-	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
-		return true
-	}
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		return false
-	}
-	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return true
-	}
-	return !strings.EqualFold(u.Host, displayHost(r))
-}
-
-func displayHost(r *http.Request) string {
-	if xfh := r.Header.Get("X-Forwarded-Host"); xfh != "" {
-		if first := strings.TrimSpace(strings.Split(xfh, ",")[0]); first != "" {
-			return first
-		}
-	}
-	if r.Host != "" {
-		return r.Host
-	}
-	return "agy-auth"
-}
-
-func clientIPKey(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
-			return first
-		}
-	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
-		return host
-	}
-	return r.RemoteAddr
-}
-
-func sanitizeNext(raw string) string {
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.Contains(raw, "\\") {
-		return "/"
-	}
-	if raw == authPrefix || strings.HasPrefix(raw, authPrefix+"/") || strings.HasPrefix(raw, authPrefix+"?") {
-		return "/"
-	}
-	return raw
-}
-
-func isUpgradeRequest(r *http.Request) bool {
-	return strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") &&
-		r.Header.Get("Upgrade") != ""
-}
-
-func isHTMLNavigation(r *http.Request) bool {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		return false
-	}
-	if isUpgradeRequest(r) {
-		return false
-	}
-	p := r.URL.Path
-	if p == "/" {
-		return true
-	}
-	if p == "/api" || strings.HasPrefix(p, "/api/") || p == "/auth" || strings.HasPrefix(p, "/auth/") {
-		return false
-	}
-	if strings.HasPrefix(p, authPrefix) {
-		return false
-	}
-	switch strings.ToLower(path.Ext(p)) {
-	case ".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".woff", ".woff2", ".ttf", ".json", ".webmanifest":
-		return false
-	}
-	return strings.Contains(r.Header.Get("Accept"), "text/html")
-}
-
-func writeHTML(w http.ResponseWriter, status int, body []byte) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	_, _ = w.Write(body)
-}
-
-func writeText(w http.ResponseWriter, status int, body string) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	_, _ = w.Write([]byte(body))
-}
-
-func redirect(w http.ResponseWriter, location string) {
-	w.Header().Set("Location", location)
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusFound)
 }

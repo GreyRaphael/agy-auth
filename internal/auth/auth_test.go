@@ -117,7 +117,7 @@ func TestStoreFailClosedSetRevokeAndClear(t *testing.T) {
 		t.Fatal("expected password unchanged after RevokeSessions")
 	}
 
-	// ClearPassword disables remote access and persists cleared state.
+	// ClearPassword disables remote access and removes state.json.
 	tok2 := reloaded.SignSession(time.Hour, now)
 	if err := reloaded.ClearPassword(); err != nil {
 		t.Fatalf("ClearPassword failed: %v", err)
@@ -125,9 +125,12 @@ func TestStoreFailClosedSetRevokeAndClear(t *testing.T) {
 	if reloaded.HasPassword() || reloaded.VerifySession(tok2, now) {
 		t.Fatal("expected remote access disabled after ClearPassword")
 	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected state.json removed after ClearPassword, stat err=%v", err)
+	}
 	reloaded2, err := Open(statePath)
 	if err != nil || reloaded2.HasPassword() {
-		t.Fatalf("expected cleared state persisted, err=%v", err)
+		t.Fatalf("expected unconfigured state after ClearPassword, err=%v", err)
 	}
 }
 

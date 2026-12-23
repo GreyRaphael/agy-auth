@@ -55,9 +55,6 @@ func startPTYProcessLinux(exePath string, args []string, opts Options) (*running
 	}
 
 	cmd := exec.Command(exePath, args...)
-	if opts.WorkDir != "" {
-		cmd.Dir = opts.WorkDir
-	}
 	if len(opts.Env) > 0 {
 		cmd.Env = opts.Env
 	}
@@ -102,9 +99,6 @@ func startPTYProcessLinux(exePath string, args []string, opts Options) (*running
 
 func startPipeProcessUnix(exePath string, args []string, opts Options) (*runningProc, error) {
 	cmd := exec.Command(exePath, args...)
-	if opts.WorkDir != "" {
-		cmd.Dir = opts.WorkDir
-	}
 	if len(opts.Env) > 0 {
 		cmd.Env = opts.Env
 	}

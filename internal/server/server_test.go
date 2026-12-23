@@ -307,3 +307,43 @@ func TestCrossSitePostRejected(t *testing.T) {
 		t.Fatalf("expected 403 for cross-site POST, got %d", rec.Code)
 	}
 }
+
+func TestAuthPrefixIndexUnknownAndStrictLoopback(t *testing.T) {
+	h, _, _, _ := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("upstream hub should not be called for %s", r.URL.Path)
+	})
+
+	// /agy-auth and /agy-auth/ redirect to password on localhost, login on remote.
+	for _, p := range []string{"/agy-auth", "/agy-auth/"} {
+		recLocal := httptest.NewRecorder()
+		h.ServeHTTP(recLocal, newLocalReq(http.MethodGet, "http://localhost:4400"+p, nil))
+		if recLocal.Code != http.StatusFound || recLocal.Header().Get("Location") != passwordPath {
+			t.Fatalf("local %s expected redirect to %s, got %d %q", p, passwordPath, recLocal.Code, recLocal.Header().Get("Location"))
+		}
+
+		recRemote := httptest.NewRecorder()
+		h.ServeHTTP(recRemote, newRemoteReq(http.MethodGet, "https://agy-hlwj.gewei.fun:8443"+p, nil))
+		if recRemote.Code != http.StatusFound || recRemote.Header().Get("Location") != loginPath {
+			t.Fatalf("remote %s expected redirect to %s, got %d %q", p, loginPath, recRemote.Code, recRemote.Header().Get("Location"))
+		}
+	}
+
+	// Unknown /agy-auth/* paths return 404 instead of leaking to upstream.
+	rec404 := httptest.NewRecorder()
+	h.ServeHTTP(rec404, newLocalReq(http.MethodGet, "http://localhost:4400/agy-auth/unknown", nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown auth subpath, got %d", rec404.Code)
+	}
+
+	// Any forwarding header disqualifies pure loopback, even with loopback X-Forwarded-For.
+	proxiedLocal := newLocalReq(http.MethodGet, "http://localhost:4400/agy-auth/password", nil)
+	proxiedLocal.Header.Set("X-Forwarded-For", "127.0.0.1")
+	if IsPureLoopback(proxiedLocal) {
+		t.Fatal("expected request with X-Forwarded-For not to qualify as pure loopback")
+	}
+	recDenied := httptest.NewRecorder()
+	h.ServeHTTP(recDenied, proxiedLocal)
+	if recDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for proxied local password access, got %d", recDenied.Code)
+	}
+}

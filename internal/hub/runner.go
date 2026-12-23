@@ -29,7 +29,6 @@ type Options struct {
 	Binary    string
 	HubPort   int
 	ExtraArgs []string
-	WorkDir   string
 	Env       []string
 	Output    io.Writer
 	// OverrideArgs, when non-nil, replaces the default `["--hub", "--hub-port", ...]` arguments.

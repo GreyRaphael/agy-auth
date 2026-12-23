@@ -113,16 +113,6 @@ func startProcess(exePath string, args []string, opts Options) (*runningProc, er
 		return nil, err
 	}
 
-	var workDirPtr *uint16
-	if opts.WorkDir != "" {
-		workDirPtr, err = windows.UTF16PtrFromString(opts.WorkDir)
-		if err != nil {
-			_ = windows.CloseHandle(job)
-			cleanupPreStart()
-			return nil, err
-		}
-	}
-
 	var envBlock *uint16
 	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_SUSPENDED)
 	if len(opts.Env) > 0 {
@@ -139,7 +129,7 @@ func startProcess(exePath string, args []string, opts Options) (*runningProc, er
 	}
 	var pi windows.ProcessInformation
 	if err := windows.CreateProcess(
-		nil, cmdLinePtr, nil, nil, false, flags, envBlock, workDirPtr, &si.StartupInfo, &pi,
+		nil, cmdLinePtr, nil, nil, false, flags, envBlock, nil, &si.StartupInfo, &pi,
 	); err != nil {
 		_ = windows.CloseHandle(job)
 		cleanupPreStart()

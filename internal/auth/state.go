@@ -35,10 +35,9 @@ type PersistedState struct {
 
 // Store manages the single remote password hash and session signing secret.
 type Store struct {
-	path      string
-	mu        sync.RWMutex
-	persisted bool
-	state     PersistedState
+	path  string
+	mu    sync.RWMutex
+	state PersistedState
 }
 
 // Open loads state.json from path, or initializes an unconfigured (fail-closed)
@@ -66,7 +65,7 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{path: path, persisted: true, state: st}, nil
+	return &Store{path: path, state: st}, nil
 }
 
 func parseState(raw []byte, path string) (PersistedState, error) {
@@ -177,11 +176,10 @@ func (s *Store) SetPassword(newPassword string) error {
 		return err
 	}
 	s.state = next
-	s.persisted = true
 	return nil
 }
 
-// ClearPassword removes the remote password (disabling remote access) and revokes all sessions.
+// ClearPassword removes state.json (disabling remote access) and revokes all sessions.
 func (s *Store) ClearPassword() error {
 	secret, err := GenerateRandomToken(secretBytes)
 	if err != nil {
@@ -189,18 +187,13 @@ func (s *Store) ClearPassword() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := PersistedState{
+	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove state file %s: %w", s.path, err)
+	}
+	s.state = PersistedState{
 		Version:       stateVersion,
-		PasswordHash:  "",
 		SessionSecret: secret,
-		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
-	if s.persisted {
-		if err := writeAtomicJSON(s.path, next); err != nil {
-			return err
-		}
-	}
-	s.state = next
 	return nil
 }
 
@@ -215,11 +208,10 @@ func (s *Store) RevokeSessions() error {
 	next := s.state
 	next.SessionSecret = secret
 	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if s.persisted || s.state.PasswordHash != "" {
+	if s.state.PasswordHash != "" {
 		if err := writeAtomicJSON(s.path, next); err != nil {
 			return err
 		}
-		s.persisted = true
 	}
 	s.state = next
 	return nil
