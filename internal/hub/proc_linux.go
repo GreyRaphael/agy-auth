@@ -15,10 +15,8 @@ import (
 )
 
 func startProcess(exePath string, args []string, opts Options) (*runningProc, error) {
-	if !opts.UsePipe {
-		if proc, err := startPTYProcessLinux(exePath, args, opts); err == nil {
-			return proc, nil
-		}
+	if proc, err := startPTYProcessLinux(exePath, args, opts); err == nil {
+		return proc, nil
 	}
 	return startPipeProcessUnix(exePath, args, opts)
 }

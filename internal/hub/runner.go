@@ -32,8 +32,6 @@ type Options struct {
 	WorkDir   string
 	Env       []string
 	Output    io.Writer
-	// UsePipe forces standard stdout/stderr pipes instead of PTY/ConPTY (used in unit tests).
-	UsePipe bool
 	// OverrideArgs, when non-nil, replaces the default `["--hub", "--hub-port", ...]` arguments.
 	OverrideArgs func(hubPort int) []string
 }

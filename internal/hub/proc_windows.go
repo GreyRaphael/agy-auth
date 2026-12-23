@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
@@ -57,83 +56,10 @@ func createKillOnCloseJob() (windows.Handle, error) {
 	return job, nil
 }
 
+// startProcess runs `agy --hub` inside a Windows Pseudo Console (ConPTY)
+// bound to a kill-on-close Job Object so startup output is captured reliably
+// and no orphan process remains if agy-auth exits or crashes.
 func startProcess(exePath string, args []string, opts Options) (*runningProc, error) {
-	if opts.UsePipe {
-		return startPipeProcessWindows(exePath, args, opts)
-	}
-	return startConPTYProcessWindows(exePath, args, opts)
-}
-
-func startPipeProcessWindows(exePath string, args []string, opts Options) (*runningProc, error) {
-	cmd := exec.Command(exePath, args...)
-	if opts.WorkDir != "" {
-		cmd.Dir = opts.WorkDir
-	}
-	if len(opts.Env) > 0 {
-		cmd.Env = opts.Env
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("stderr pipe: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start %s: %w", exePath, err)
-	}
-
-	job, err := createKillOnCloseJob()
-	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil, err
-	}
-	procH, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
-	if err != nil {
-		_ = windows.CloseHandle(job)
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil, fmt.Errorf("OpenProcess: %w", err)
-	}
-	if err := windows.AssignProcessToJobObject(job, procH); err != nil {
-		_ = windows.CloseHandle(procH)
-		_ = windows.CloseHandle(job)
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil, fmt.Errorf("AssignProcessToJobObject: %w", err)
-	}
-	_ = windows.CloseHandle(procH)
-
-	var closeOnce sync.Once
-	closeJob := func(terminate bool) {
-		closeOnce.Do(func() {
-			if terminate {
-				_ = windows.TerminateJobObject(job, 0)
-			}
-			_ = windows.CloseHandle(job)
-		})
-	}
-
-	return &runningProc{
-		readers: []io.ReadCloser{stdout, stderr},
-		wait: func() error {
-			err := cmd.Wait()
-			closeJob(false)
-			return err
-		},
-		stop: func(done <-chan struct{}, timeout time.Duration) error {
-			closeJob(true)
-			return waitDone(done, timeout)
-		},
-	}, nil
-}
-
-// startConPTYProcessWindows runs `agy --hub` inside a Windows Pseudo Console (ConPTY)
-// bound to a kill-on-close Job Object. `agy --hub` writes its startup URL directly to
-// the Windows console and stays silent on plain pipes, so ConPTY is required on Win10+.
-func startConPTYProcessWindows(exePath string, args []string, opts Options) (*runningProc, error) {
 	var inR, inW, outR, outW windows.Handle
 	if err := windows.CreatePipe(&inR, &inW, nil, 0); err != nil {
 		return nil, fmt.Errorf("CreatePipe(in): %w", err)
@@ -153,41 +79,37 @@ func startConPTYProcessWindows(exePath string, args []string, opts Options) (*ru
 		_ = windows.CloseHandle(outW)
 		return nil, fmt.Errorf("CreatePseudoConsole: %w", err)
 	}
-	// The pseudo console owns duplicated references to inR and outW.
 	_ = windows.CloseHandle(inR)
 	_ = windows.CloseHandle(outW)
 
-	attrList, err := windows.NewProcThreadAttributeList(1)
-	if err != nil {
+	cleanupPreStart := func() {
 		windows.ClosePseudoConsole(hpc)
 		_ = windows.CloseHandle(inW)
 		_ = windows.CloseHandle(outR)
+	}
+
+	attrList, err := windows.NewProcThreadAttributeList(1)
+	if err != nil {
+		cleanupPreStart()
 		return nil, fmt.Errorf("NewProcThreadAttributeList: %w", err)
 	}
 	defer attrList.Delete()
 
 	if err := setPseudoConsoleAttribute(attrList, hpc); err != nil {
-		windows.ClosePseudoConsole(hpc)
-		_ = windows.CloseHandle(inW)
-		_ = windows.CloseHandle(outR)
+		cleanupPreStart()
 		return nil, fmt.Errorf("UpdateProcThreadAttribute: %w", err)
 	}
 
 	job, err := createKillOnCloseJob()
 	if err != nil {
-		windows.ClosePseudoConsole(hpc)
-		_ = windows.CloseHandle(inW)
-		_ = windows.CloseHandle(outR)
+		cleanupPreStart()
 		return nil, err
 	}
 
-	cmdLine := buildWindowsCmdLine(exePath, args)
-	cmdLinePtr, err := windows.UTF16PtrFromString(cmdLine)
+	cmdLinePtr, err := windows.UTF16PtrFromString(buildWindowsCmdLine(exePath, args))
 	if err != nil {
 		_ = windows.CloseHandle(job)
-		windows.ClosePseudoConsole(hpc)
-		_ = windows.CloseHandle(inW)
-		_ = windows.CloseHandle(outR)
+		cleanupPreStart()
 		return nil, err
 	}
 
@@ -196,9 +118,7 @@ func startConPTYProcessWindows(exePath string, args []string, opts Options) (*ru
 		workDirPtr, err = windows.UTF16PtrFromString(opts.WorkDir)
 		if err != nil {
 			_ = windows.CloseHandle(job)
-			windows.ClosePseudoConsole(hpc)
-			_ = windows.CloseHandle(inW)
-			_ = windows.CloseHandle(outR)
+			cleanupPreStart()
 			return nil, err
 		}
 	}
@@ -219,21 +139,10 @@ func startConPTYProcessWindows(exePath string, args []string, opts Options) (*ru
 	}
 	var pi windows.ProcessInformation
 	if err := windows.CreateProcess(
-		nil,
-		cmdLinePtr,
-		nil,
-		nil,
-		false,
-		flags,
-		envBlock,
-		workDirPtr,
-		&si.StartupInfo,
-		&pi,
+		nil, cmdLinePtr, nil, nil, false, flags, envBlock, workDirPtr, &si.StartupInfo, &pi,
 	); err != nil {
 		_ = windows.CloseHandle(job)
-		windows.ClosePseudoConsole(hpc)
-		_ = windows.CloseHandle(inW)
-		_ = windows.CloseHandle(outR)
+		cleanupPreStart()
 		return nil, fmt.Errorf("CreateProcess(%s): %w", exePath, err)
 	}
 
@@ -242,9 +151,7 @@ func startConPTYProcessWindows(exePath string, args []string, opts Options) (*ru
 		_ = windows.CloseHandle(pi.Thread)
 		_ = windows.CloseHandle(pi.Process)
 		_ = windows.CloseHandle(job)
-		windows.ClosePseudoConsole(hpc)
-		_ = windows.CloseHandle(inW)
-		_ = windows.CloseHandle(outR)
+		cleanupPreStart()
 		return nil, fmt.Errorf("AssignProcessToJobObject: %w", err)
 	}
 
@@ -253,9 +160,7 @@ func startConPTYProcessWindows(exePath string, args []string, opts Options) (*ru
 		_ = windows.CloseHandle(pi.Thread)
 		_ = windows.CloseHandle(pi.Process)
 		_ = windows.CloseHandle(job)
-		windows.ClosePseudoConsole(hpc)
-		_ = windows.CloseHandle(inW)
-		_ = windows.CloseHandle(outR)
+		cleanupPreStart()
 		return nil, fmt.Errorf("ResumeThread: %w", err)
 	}
 	_ = windows.CloseHandle(pi.Thread)
@@ -269,7 +174,6 @@ func startConPTYProcessWindows(exePath string, args []string, opts Options) (*ru
 				_ = windows.TerminateJobObject(job, 0)
 			}
 			_ = windows.CloseHandle(job)
-			// Closing the pseudo console sends EOF to outFile so scanStream drains cleanly.
 			windows.ClosePseudoConsole(hpc)
 			_ = windows.CloseHandle(inW)
 		})
@@ -290,7 +194,15 @@ func startConPTYProcessWindows(exePath string, args []string, opts Options) (*ru
 		},
 		stop: func(done <-chan struct{}, timeout time.Duration) error {
 			cleanup(true)
-			return waitDone(done, timeout)
+			if timeout <= 0 {
+				timeout = 3 * time.Second
+			}
+			select {
+			case <-done:
+				return nil
+			case <-time.After(timeout):
+				return fmt.Errorf("timed out waiting for agy --hub to exit")
+			}
 		},
 	}, nil
 }
@@ -312,16 +224,4 @@ func createWindowsEnvBlock(env []string) *uint16 {
 	}
 	encoded = append(encoded, 0)
 	return &encoded[0]
-}
-
-func waitDone(done <-chan struct{}, timeout time.Duration) error {
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-	select {
-	case <-done:
-		return nil
-	case <-time.After(timeout):
-		return fmt.Errorf("timed out waiting for agy --hub to exit")
-	}
 }

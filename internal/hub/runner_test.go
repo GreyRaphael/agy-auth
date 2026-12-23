@@ -82,59 +82,50 @@ func TestHelperHubProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestRunnerLifecyclePipeAndPTY(t *testing.T) {
-	for _, usePipe := range []bool{true, false} {
-		name := "pty"
-		if usePipe {
-			name = "pipe"
-		}
-		t.Run(name, func(t *testing.T) {
-			freePort, err := PickFreePort()
-			if err != nil {
-				t.Fatal(err)
-			}
+func TestRunnerLifecycle(t *testing.T) {
+	freePort, err := PickFreePort()
+	if err != nil {
+		t.Fatal(err)
+	}
 
-			var out bytes.Buffer
-			runner := NewRunner(Options{
-				Binary:  os.Args[0],
-				HubPort: freePort,
-				Output:  &out,
-				UsePipe: usePipe,
-				Env:     append(os.Environ(), "AGY_AUTH_TEST_HELPER=1", "AGY_AUTH_TEST_PORT="+strconv.Itoa(freePort)),
-				OverrideArgs: func(hubPort int) []string {
-					return []string{"-test.run=^TestHelperHubProcess$"}
-				},
-			})
+	var out bytes.Buffer
+	runner := NewRunner(Options{
+		Binary:  os.Args[0],
+		HubPort: freePort,
+		Output:  &out,
+		Env:     append(os.Environ(), "AGY_AUTH_TEST_HELPER=1", "AGY_AUTH_TEST_PORT="+strconv.Itoa(freePort)),
+		OverrideArgs: func(hubPort int) []string {
+			return []string{"-test.run=^TestHelperHubProcess$"}
+		},
+	})
 
-			if err := runner.Start(); err != nil {
-				t.Fatalf("Start failed: %v", err)
-			}
-			defer func() {
-				_ = runner.Stop(3 * time.Second)
-			}()
+	if err := runner.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() {
+		_ = runner.Stop(3 * time.Second)
+	}()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-			defer cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
 
-			snap, err := runner.WaitReady(ctx)
-			if err != nil {
-				t.Fatalf("WaitReady failed: %v (output=%q)", err, out.String())
-			}
-			if !snap.Ready || snap.Port != freePort || snap.Token != "deadbeef00112233445566778899aabb" || snap.BootID == "" {
-				t.Fatalf("unexpected snapshot: %+v", snap)
-			}
-			if !strings.Contains(out.String(), "Open in your browser:") {
-				t.Fatalf("expected child output forwarded to Output, got: %q", out.String())
-			}
+	snap, err := runner.WaitReady(ctx)
+	if err != nil {
+		t.Fatalf("WaitReady failed: %v (output=%q)", err, out.String())
+	}
+	if !snap.Ready || snap.Port != freePort || snap.Token != "deadbeef00112233445566778899aabb" || snap.BootID == "" {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	if !strings.Contains(out.String(), "Open in your browser:") {
+		t.Fatalf("expected child output forwarded to Output, got: %q", out.String())
+	}
 
-			if err := runner.Stop(3 * time.Second); err != nil {
-				t.Fatalf("Stop failed: %v", err)
-			}
-			select {
-			case <-runner.Done():
-			case <-time.After(3 * time.Second):
-				t.Fatal("expected Done channel to close after Stop")
-			}
-		})
+	if err := runner.Stop(3 * time.Second); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	select {
+	case <-runner.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected Done channel to close after Stop")
 	}
 }
