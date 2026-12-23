@@ -25,63 +25,48 @@ func (e *PasswordValidationError) Error() string {
 }
 
 // PersistedState is stored atomically in <binary_dir>/state.json with mode 0600.
+// An empty PasswordHash means remote access is disabled (fail-closed).
 type PersistedState struct {
-	Version            int    `json:"version"`
-	PasswordHash       string `json:"password_hash"`
-	MustChangePassword bool   `json:"must_change_password"`
-	SessionSecret      string `json:"session_secret"`
-	UpdatedAt          string `json:"updated_at"`
+	Version       int    `json:"version"`
+	PasswordHash  string `json:"password_hash"`
+	SessionSecret string `json:"session_secret"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
 }
 
-// Store manages the single-password hash, default-password state, and session signing secret.
+// Store manages the single remote password hash and session signing secret.
 type Store struct {
-	path  string
-	mu    sync.RWMutex
-	state PersistedState
+	path      string
+	mu        sync.RWMutex
+	persisted bool
+	state     PersistedState
 }
 
-// Open loads state.json from path, or initializes it with DefaultPassword (Admin1984)
-// and must_change_password=true when the file does not exist yet.
-// The second return value is true when a fresh default state file was created.
-func Open(path string) (*Store, bool, error) {
+// Open loads state.json from path, or initializes an unconfigured (fail-closed)
+// in-memory state when the file does not exist yet.
+func Open(path string) (*Store, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return nil, false, fmt.Errorf("read state file %s: %w", path, err)
+			return nil, fmt.Errorf("read state file %s: %w", path, err)
 		}
-		st, err := newDefaultState()
+		secret, err := GenerateRandomToken(secretBytes)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
-		if err := writeAtomicJSON(path, st); err != nil {
-			return nil, false, err
-		}
-		return &Store{path: path, state: st}, true, nil
+		return &Store{
+			path: path,
+			state: PersistedState{
+				Version:       stateVersion,
+				SessionSecret: secret,
+			},
+		}, nil
 	}
 
 	st, err := parseState(raw, path)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return &Store{path: path, state: st}, false, nil
-}
-
-func newDefaultState() (PersistedState, error) {
-	hash, err := HashPassword(DefaultPassword)
-	if err != nil {
-		return PersistedState{}, err
-	}
-	secret, err := GenerateRandomToken(secretBytes)
-	if err != nil {
-		return PersistedState{}, err
-	}
-	return PersistedState{
-		Version:            stateVersion,
-		PasswordHash:       hash,
-		MustChangePassword: true,
-		SessionSecret:      secret,
-		UpdatedAt:          time.Now().UTC().Format(time.RFC3339),
-	}, nil
+	return &Store{path: path, persisted: true, state: st}, nil
 }
 
 func parseState(raw []byte, path string) (PersistedState, error) {
@@ -91,9 +76,6 @@ func parseState(raw []byte, path string) (PersistedState, error) {
 	}
 	if st.Version != stateVersion {
 		return st, fmt.Errorf("unsupported state version %d in %s", st.Version, path)
-	}
-	if st.PasswordHash == "" {
-		return st, fmt.Errorf("empty password_hash in %s", path)
 	}
 	if st.SessionSecret == "" {
 		return st, fmt.Errorf("empty session_secret in %s", path)
@@ -128,30 +110,22 @@ func writeAtomicJSON(path string, st PersistedState) error {
 	return nil
 }
 
-// Path returns the backing state.json file path.
-func (s *Store) Path() string {
-	return s.path
-}
-
-// MustChangePassword reports whether the server is still using the initial default password.
-func (s *Store) MustChangePassword() bool {
+// HasPassword reports whether a remote access password is configured.
+func (s *Store) HasPassword() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.state.MustChangePassword
+	return s.state.PasswordHash != ""
 }
 
-// UpdatedAt returns the RFC3339 timestamp of the latest state mutation.
-func (s *Store) UpdatedAt() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.state.UpdatedAt
-}
-
-// VerifyPassword checks candidate against the persisted scrypt hash.
+// VerifyPassword checks candidate in constant time; returns false when unconfigured.
 func (s *Store) VerifyPassword(candidate string) bool {
 	s.mu.RLock()
 	hash := s.state.PasswordHash
 	s.mu.RUnlock()
+	if hash == "" {
+		_ = VerifyPassword(candidate, dummyHash)
+		return false
+	}
 	return VerifyPassword(candidate, hash)
 }
 
@@ -164,17 +138,22 @@ func (s *Store) SignSession(ttl time.Duration, now time.Time) string {
 }
 
 // VerifySession checks a session cookie token against the active signing secret.
+// Always returns false when no password is configured.
 func (s *Store) VerifySession(token string, now time.Time) bool {
 	s.mu.RLock()
+	hasPass := s.state.PasswordHash != ""
 	secret := s.state.SessionSecret
 	s.mu.RUnlock()
+	if !hasPass {
+		return false
+	}
 	return VerifySessionToken(token, secret, now)
 }
 
-// ChangePassword validates newPassword, updates the hash, clears must_change_password,
-// and rotates the session secret so all previous remote cookies are invalidated immediately.
-func (s *Store) ChangePassword(newPassword string) error {
-	if missing := ValidatePassword(newPassword, true); len(missing) > 0 {
+// SetPassword validates, hashes, and persists a new remote password while
+// rotating the session secret so all previous remote cookies stop working immediately.
+func (s *Store) SetPassword(newPassword string) error {
+	if missing := ValidatePassword(newPassword); len(missing) > 0 {
 		return &PasswordValidationError{Missing: missing}
 	}
 	hash, err := HashPassword(newPassword)
@@ -189,14 +168,37 @@ func (s *Store) ChangePassword(newPassword string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := PersistedState{
-		Version:            stateVersion,
-		PasswordHash:       hash,
-		MustChangePassword: false,
-		SessionSecret:      secret,
-		UpdatedAt:          time.Now().UTC().Format(time.RFC3339),
+		Version:       stateVersion,
+		PasswordHash:  hash,
+		SessionSecret: secret,
+		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := writeAtomicJSON(s.path, next); err != nil {
 		return err
+	}
+	s.state = next
+	s.persisted = true
+	return nil
+}
+
+// ClearPassword removes the remote password (disabling remote access) and revokes all sessions.
+func (s *Store) ClearPassword() error {
+	secret, err := GenerateRandomToken(secretBytes)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := PersistedState{
+		Version:       stateVersion,
+		PasswordHash:  "",
+		SessionSecret: secret,
+		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	if s.persisted {
+		if err := writeAtomicJSON(s.path, next); err != nil {
+			return err
+		}
 	}
 	s.state = next
 	return nil
@@ -213,24 +215,11 @@ func (s *Store) RevokeSessions() error {
 	next := s.state
 	next.SessionSecret = secret
 	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := writeAtomicJSON(s.path, next); err != nil {
-		return err
-	}
-	s.state = next
-	return nil
-}
-
-// ResetToDefault restores the default password (Admin1984), re-enables forced password change,
-// and revokes every active session.
-func (s *Store) ResetToDefault() error {
-	next, err := newDefaultState()
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := writeAtomicJSON(s.path, next); err != nil {
-		return err
+	if s.persisted || s.state.PasswordHash != "" {
+		if err := writeAtomicJSON(s.path, next); err != nil {
+			return err
+		}
+		s.persisted = true
 	}
 	s.state = next
 	return nil

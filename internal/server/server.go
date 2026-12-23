@@ -22,6 +22,7 @@ const (
 	enterPath       = "/_agy_auth/enter"
 	logoutPath      = "/_agy_auth/logout"
 	revokePath      = "/_agy_auth/revoke"
+	clearPath       = "/_agy_auth/clear"
 	sessionCookie   = "agy_auth"
 	bootCookie      = "agy_boot"
 	maxFormBodySize = 8 * 1024
@@ -32,8 +33,8 @@ type HubProvider interface {
 	State() hub.Snapshot
 }
 
-// Handler implements the portable single-password gate, password management UI,
-// seamless token bridge, and localhost-rewriting reverse proxy for `agy --hub`.
+// Handler implements the fail-closed single-password remote gate, local-only
+// password management UI, seamless token bridge, and localhost-rewriting proxy.
 type Handler struct {
 	cfg     config.Config
 	store   *auth.Store
@@ -64,14 +65,12 @@ func New(cfg config.Config, store *auth.Store, limiter *auth.RateLimiter, hubPro
 
 func (h *Handler) rewriteProxyRequest(pr *httputil.ProxyRequest) {
 	snap := h.hub.State()
-	target := &url.URL{
+	pr.SetURL(&url.URL{
 		Scheme: "http",
 		Host:   fmt.Sprintf("127.0.0.1:%d", snap.Port),
-	}
-	pr.SetURL(target)
+	})
 
-	// Make agy --hub see a clean direct localhost request without reverse-proxy headers
-	// or agy-auth's own cookies, so Caddy only needs a single `reverse_proxy` line.
+	// Present a clean local request to agy --hub so upstream Caddy needs only a single reverse_proxy line.
 	pr.Out.Header.Del("X-Forwarded-For")
 	pr.Out.Header.Del("X-Forwarded-Host")
 	pr.Out.Header.Del("X-Forwarded-Proto")
@@ -98,14 +97,8 @@ func stripAuthCookies(req *http.Request) {
 	for _, header := range raw {
 		for _, part := range strings.Split(header, ";") {
 			trimmed := strings.TrimSpace(part)
-			if trimmed == "" {
-				continue
-			}
 			name, _, ok := strings.Cut(trimmed, "=")
-			if !ok {
-				continue
-			}
-			if name == sessionCookie || name == bootCookie {
+			if !ok || name == sessionCookie || name == bootCookie {
 				continue
 			}
 			kept = append(kept, trimmed)
@@ -135,10 +128,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case revokePath:
 		h.handleRevoke(w, r)
 		return
+	case clearPath:
+		h.handleClear(w, r)
+		return
 	}
 
-	local := h.isLocalBypass(r)
-	if !local {
+	if !IsPureLoopback(r) {
+		if !h.store.HasPassword() {
+			if isHTMLNavigation(r) {
+				h.renderUnconfigured(w, r)
+				return
+			}
+			writeText(w, http.StatusForbidden, "remote password not configured")
+			return
+		}
 		if !h.hasValidSession(r) {
 			if isHTMLNavigation(r) {
 				next := sanitizeNext(r.URL.RequestURI())
@@ -146,14 +149,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeText(w, http.StatusUnauthorized, "unauthorized")
-			return
-		}
-		if h.store.MustChangePassword() {
-			if isHTMLNavigation(r) {
-				redirect(w, passwordPath)
-				return
-			}
-			writeText(w, http.StatusForbidden, "password change required")
 			return
 		}
 	}
@@ -168,9 +163,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// For top-level HTML page loads whose browser hasn't synced the current hub BootID yet,
-	// redirect to /_agy_auth/enter (a distinct path) so location.replace("/#t=...") performs
-	// a full navigation instead of a same-document hash change.
+	// Redirect top-level page loads through /_agy_auth/enter when BootID hasn't synced yet,
+	// so location.replace("/#t=...") triggers a full document navigation instead of a hash-only change.
 	if r.Method == http.MethodGet && isHTMLNavigation(r) && !isUpgradeRequest(r) {
 		if c, err := r.Cookie(bootCookie); err != nil || c.Value != snap.BootID {
 			next := sanitizeNext(r.URL.RequestURI())
@@ -183,18 +177,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if h.isLocalBypass(r) {
+	if IsPureLoopback(r) {
 		redirect(w, "/")
+		return
+	}
+	if !h.store.HasPassword() {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			h.renderUnconfigured(w, r)
+			return
+		}
+		writeText(w, http.StatusForbidden, "remote password not configured")
 		return
 	}
 
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		if h.hasValidSession(r) {
-			if h.store.MustChangePassword() {
-				redirect(w, passwordPath)
-				return
-			}
 			redirect(w, sanitizeNext(r.URL.Query().Get("next")))
 			return
 		}
@@ -220,8 +218,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		password := r.FormValue("password")
-		if !h.store.VerifyPassword(password) {
+		if !h.store.VerifyPassword(r.FormValue("password")) {
 			h.limiter.RecordFailure(clientKey)
 			if allowed, retry := h.limiter.Check(clientKey); !allowed {
 				w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
@@ -235,10 +232,6 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 		h.limiter.Reset(clientKey)
 		h.setSessionCookie(w, r)
-		if h.store.MustChangePassword() {
-			redirect(w, passwordPath)
-			return
-		}
 		redirect(w, next)
 
 	default:
@@ -247,13 +240,8 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePassword(w http.ResponseWriter, r *http.Request) {
-	local := h.isLocalBypass(r)
-	if !local && !h.hasValidSession(r) {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			redirect(w, loginPath+"?next="+url.QueryEscape(passwordPath))
-			return
-		}
-		writeText(w, http.StatusUnauthorized, "unauthorized")
+	if !IsPureLoopback(r) {
+		writeText(w, http.StatusForbidden, "password management is only available on localhost")
 		return
 	}
 
@@ -262,11 +250,13 @@ func (h *Handler) handlePassword(w http.ResponseWriter, r *http.Request) {
 		notice := ""
 		switch r.URL.Query().Get("notice") {
 		case "saved":
-			notice = "密码已修改成功，其他已登录会话已全部下线。"
+			notice = "远程密码已保存，旧的远程会话已全部下线。"
 		case "revoked":
 			notice = "所有远程会话已全部下线。"
+		case "cleared":
+			notice = "已清除远程密码，远程访问现已关闭。"
 		}
-		h.renderPassword(w, r, http.StatusOK, local, notice, "")
+		h.renderPassword(w, r, http.StatusOK, notice, "")
 
 	case http.MethodPost:
 		if isCrossSitePost(r) {
@@ -279,32 +269,13 @@ func (h *Handler) handlePassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if !local {
-			current := r.FormValue("current_password")
-			if !h.store.VerifyPassword(current) {
-				h.renderPassword(w, r, http.StatusUnauthorized, local, "", "当前密码不正确。")
-				return
-			}
-		}
-
 		newPass := r.FormValue("new_password")
-		confirm := r.FormValue("confirm_password")
-		if newPass != confirm {
-			h.renderPassword(w, r, http.StatusBadRequest, local, "", "两次输入的新密码不一致。")
+		if newPass != r.FormValue("confirm_password") {
+			h.renderPassword(w, r, http.StatusBadRequest, "", "两次输入的密码不一致。")
 			return
 		}
-
-		wasMustChange := h.store.MustChangePassword()
-		if err := h.store.ChangePassword(newPass); err != nil {
-			h.renderPassword(w, r, http.StatusBadRequest, local, "", err.Error())
-			return
-		}
-
-		if !local {
-			h.setSessionCookie(w, r)
-		}
-		if wasMustChange {
-			redirect(w, "/")
+		if err := h.store.SetPassword(newPass); err != nil {
+			h.renderPassword(w, r, http.StatusBadRequest, "", err.Error())
 			return
 		}
 		redirect(w, passwordPath+"?notice=saved")
@@ -319,15 +290,14 @@ func (h *Handler) handleEnter(w http.ResponseWriter, r *http.Request) {
 		writeText(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	local := h.isLocalBypass(r)
-	if !local {
+	if !IsPureLoopback(r) {
+		if !h.store.HasPassword() {
+			h.renderUnconfigured(w, r)
+			return
+		}
 		if !h.hasValidSession(r) {
 			next := sanitizeNext(r.URL.Query().Get("next"))
 			redirect(w, loginPath+"?next="+url.QueryEscape(next))
-			return
-		}
-		if h.store.MustChangePassword() {
-			redirect(w, passwordPath)
 			return
 		}
 	}
@@ -344,10 +314,9 @@ func (h *Handler) handleEnter(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   h.shouldUseSecureCookie(r),
+		Secure:   shouldUseSecureCookie(r),
 	})
-	next := sanitizeNext(r.URL.Query().Get("next"))
-	writeHTML(w, http.StatusOK, renderEnterHTML(next, snap.Token))
+	writeHTML(w, http.StatusOK, renderEnterHTML(sanitizeNext(r.URL.Query().Get("next")), snap.Token))
 }
 
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -364,6 +333,10 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleRevoke(w http.ResponseWriter, r *http.Request) {
+	if !IsPureLoopback(r) {
+		writeText(w, http.StatusForbidden, "password management is only available on localhost")
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeText(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -372,29 +345,35 @@ func (h *Handler) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		writeText(w, http.StatusForbidden, "forbidden cross-site request")
 		return
 	}
-	local := h.isLocalBypass(r)
-	if !local && !h.hasValidSession(r) {
-		writeText(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	if err := h.store.RevokeSessions(); err != nil {
 		writeText(w, http.StatusInternalServerError, "failed to revoke sessions")
 		return
 	}
-	h.clearCookies(w, r)
-	if local {
-		redirect(w, passwordPath+"?notice=revoked")
+	redirect(w, passwordPath+"?notice=revoked")
+}
+
+func (h *Handler) handleClear(w http.ResponseWriter, r *http.Request) {
+	if !IsPureLoopback(r) {
+		writeText(w, http.StatusForbidden, "password management is only available on localhost")
 		return
 	}
-	redirect(w, loginPath)
+	if r.Method != http.MethodPost {
+		writeText(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if isCrossSitePost(r) {
+		writeText(w, http.StatusForbidden, "forbidden cross-site request")
+		return
+	}
+	if err := h.store.ClearPassword(); err != nil {
+		writeText(w, http.StatusInternalServerError, "failed to clear password")
+		return
+	}
+	redirect(w, passwordPath+"?notice=cleared")
 }
 
 func (h *Handler) renderLogin(w http.ResponseWriter, r *http.Request, status int, next, errMsg string) {
-	body, err := renderLoginHTML(loginViewData{
-		Host:  displayHost(r),
-		Next:  next,
-		Error: errMsg,
-	})
+	body, err := renderLoginHTML(displayHost(r), next, errMsg)
 	if err != nil {
 		writeText(w, http.StatusInternalServerError, "template error")
 		return
@@ -402,14 +381,17 @@ func (h *Handler) renderLogin(w http.ResponseWriter, r *http.Request, status int
 	writeHTML(w, status, body)
 }
 
-func (h *Handler) renderPassword(w http.ResponseWriter, r *http.Request, status int, local bool, notice, errMsg string) {
-	body, err := renderPasswordHTML(passwordViewData{
-		Host:       displayHost(r),
-		MustChange: h.store.MustChangePassword(),
-		IsLocal:    local,
-		Notice:     notice,
-		Error:      errMsg,
-	})
+func (h *Handler) renderUnconfigured(w http.ResponseWriter, r *http.Request) {
+	body, err := renderUnconfiguredHTML(displayHost(r))
+	if err != nil {
+		writeText(w, http.StatusInternalServerError, "template error")
+		return
+	}
+	writeHTML(w, http.StatusServiceUnavailable, body)
+}
+
+func (h *Handler) renderPassword(w http.ResponseWriter, r *http.Request, status int, notice, errMsg string) {
+	body, err := renderPasswordHTML(displayHost(r), h.store.HasPassword(), notice, errMsg)
 	if err != nil {
 		writeText(w, http.StatusInternalServerError, "template error")
 		return
@@ -419,20 +401,19 @@ func (h *Handler) renderPassword(w http.ResponseWriter, r *http.Request, status 
 
 func (h *Handler) setSessionCookie(w http.ResponseWriter, r *http.Request) {
 	ttl := time.Duration(h.cfg.SessionTTLDays) * 24 * time.Hour
-	token := h.store.SignSession(ttl, h.now())
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
-		Value:    token,
+		Value:    h.store.SignSession(ttl, h.now()),
 		Path:     "/",
 		MaxAge:   int(ttl.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   h.shouldUseSecureCookie(r),
+		Secure:   shouldUseSecureCookie(r),
 	})
 }
 
 func (h *Handler) clearCookies(w http.ResponseWriter, r *http.Request) {
-	secure := h.shouldUseSecureCookie(r)
+	secure := shouldUseSecureCookie(r)
 	for _, name := range []string{sessionCookie, bootCookie} {
 		http.SetCookie(w, &http.Cookie{
 			Name:     name,
@@ -454,7 +435,7 @@ func (h *Handler) hasValidSession(r *http.Request) bool {
 	return h.store.VerifySession(c.Value, h.now())
 }
 
-func (h *Handler) shouldUseSecureCookie(r *http.Request) bool {
+func shouldUseSecureCookie(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
@@ -463,12 +444,8 @@ func (h *Handler) shouldUseSecureCookie(r *http.Request) bool {
 	return strings.EqualFold(first, "https")
 }
 
-func (h *Handler) isLocalBypass(r *http.Request) bool {
-	return IsPureLoopback(r)
-}
-
-// IsPureLoopback returns true only when the TCP peer, Host header, and lack of any
-// remote reverse-proxy forwarding headers all indicate a direct local browser access.
+// IsPureLoopback returns true only when the TCP peer, Host header, and absence of
+// remote proxy forwarding headers all indicate a direct local browser request.
 func IsPureLoopback(r *http.Request) bool {
 	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -532,8 +509,7 @@ func isCrossSitePost(r *http.Request) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return true
 	}
-	expectedHost := displayHost(r)
-	return !strings.EqualFold(u.Host, expectedHost)
+	return !strings.EqualFold(u.Host, displayHost(r))
 }
 
 func displayHost(r *http.Request) string {
@@ -592,8 +568,7 @@ func isHTMLNavigation(r *http.Request) bool {
 	if strings.HasPrefix(p, authPrefix) {
 		return false
 	}
-	ext := strings.ToLower(path.Ext(p))
-	switch ext {
+	switch strings.ToLower(path.Ext(p)) {
 	case ".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".woff", ".woff2", ".ttf", ".json", ".webmanifest":
 		return false
 	}

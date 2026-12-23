@@ -86,7 +86,7 @@ func main() {
 	}
 
 	statePath := filepath.Join(dataDir, config.StateFileName)
-	store, created, err := auth.Open(statePath)
+	store, err := auth.Open(statePath)
 	if err != nil {
 		log.Fatalf("初始化认证状态失败: %v", err)
 	}
@@ -115,7 +115,7 @@ func main() {
 	}
 
 	_, listenPort, _ := net.SplitHostPort(ln.Addr().String())
-	printBanner(cfg, cfgPath, statePath, listenPort, runner.State().Port, created, store.MustChangePassword())
+	printBanner(cfg, cfgPath, statePath, listenPort, runner.State().Port, store.HasPassword())
 
 	srvErrCh := make(chan error, 1)
 	go func() {
@@ -154,20 +154,21 @@ func main() {
 	}
 }
 
-func printBanner(cfg config.Config, cfgPath, statePath, listenPort string, hubPort int, created, mustChange bool) {
+func printBanner(cfg config.Config, cfgPath, statePath, listenPort string, hubPort int, hasPassword bool) {
 	fmt.Printf("============================================================\n")
 	fmt.Printf("agy-auth %s 已启动\n", version)
 	fmt.Printf("对外监听:   http://%s\n", cfg.Listen)
 	fmt.Printf("本机直连:   http://localhost:%s/ (纯本机免密)\n", listenPort)
-	fmt.Printf("密码管理:   http://localhost:%s/_agy_auth/password\n", listenPort)
+	fmt.Printf("密码管理:   http://localhost:%s/_agy_auth/password (仅本机可访问)\n", listenPort)
 	fmt.Printf("内部 Hub:   http://127.0.0.1:%d (由 agy-auth 托管)\n", hubPort)
 	fmt.Printf("便携目录:   %s\n", filepath.Dir(statePath))
 	if _, err := os.Stat(cfgPath); err == nil {
 		fmt.Printf("配置文件:   %s\n", cfgPath)
 	}
-	fmt.Printf("状态文件:   %s\n", statePath)
-	if created || mustChange {
-		fmt.Printf("[安全提示]  当前使用默认密码 %s，远程首次登录后必须修改密码才能进入 Hub。\n", auth.DefaultPassword)
+	if hasPassword {
+		fmt.Printf("远程访问:   已启用密码保护（状态文件: %s）\n", statePath)
+	} else {
+		fmt.Printf("[安全提示]  尚未设置远程密码，远程访问默认关闭。请在本机打开上方密码管理页设置。\n")
 	}
 	fmt.Printf("============================================================\n")
 }

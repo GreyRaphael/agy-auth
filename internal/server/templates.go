@@ -7,42 +7,76 @@ import (
 	"html/template"
 )
 
-//go:embed assets/login.html assets/password.html
+//go:embed assets/style.css assets/login.html assets/unconfigured.html assets/password.html
 var assetFS embed.FS
 
 var (
-	loginTmpl    = template.Must(template.ParseFS(assetFS, "assets/login.html"))
-	passwordTmpl = template.Must(template.ParseFS(assetFS, "assets/password.html"))
+	sharedCSS        = mustReadCSS("assets/style.css")
+	loginTmpl        = template.Must(template.ParseFS(assetFS, "assets/login.html"))
+	unconfiguredTmpl = template.Must(template.ParseFS(assetFS, "assets/unconfigured.html"))
+	passwordTmpl     = template.Must(template.ParseFS(assetFS, "assets/password.html"))
 )
 
+func mustReadCSS(name string) template.CSS {
+	raw, err := assetFS.ReadFile(name)
+	if err != nil {
+		panic(err)
+	}
+	return template.CSS(raw)
+}
+
 type loginViewData struct {
+	Style template.CSS
 	Host  string
 	Next  string
 	Error string
 }
 
+type unconfiguredViewData struct {
+	Style template.CSS
+	Host  string
+}
+
 type passwordViewData struct {
+	Style      template.CSS
 	Host       string
-	MustChange bool
-	IsLocal    bool
+	Configured bool
 	Notice     string
 	Error      string
 }
 
-func renderLoginHTML(data loginViewData) ([]byte, error) {
+func renderTemplate(t *template.Template, data any) ([]byte, error) {
 	var buf bytes.Buffer
-	if err := loginTmpl.Execute(&buf, data); err != nil {
+	if err := t.Execute(&buf, data); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
-func renderPasswordHTML(data passwordViewData) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := passwordTmpl.Execute(&buf, data); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+func renderLoginHTML(host, next, errMsg string) ([]byte, error) {
+	return renderTemplate(loginTmpl, loginViewData{
+		Style: sharedCSS,
+		Host:  host,
+		Next:  next,
+		Error: errMsg,
+	})
+}
+
+func renderUnconfiguredHTML(host string) ([]byte, error) {
+	return renderTemplate(unconfiguredTmpl, unconfiguredViewData{
+		Style: sharedCSS,
+		Host:  host,
+	})
+}
+
+func renderPasswordHTML(host string, configured bool, notice, errMsg string) ([]byte, error) {
+	return renderTemplate(passwordTmpl, passwordViewData{
+		Style:      sharedCSS,
+		Host:       host,
+		Configured: configured,
+		Notice:     notice,
+		Error:      errMsg,
+	})
 }
 
 func renderEnterHTML(nextPath, token string) []byte {

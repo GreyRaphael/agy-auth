@@ -29,16 +29,13 @@ func TestPasswordHashAndVerify(t *testing.T) {
 }
 
 func TestValidatePasswordPolicy(t *testing.T) {
-	if missing := ValidatePassword("StrongPass99", true); len(missing) != 0 {
+	if missing := ValidatePassword("StrongPass99"); len(missing) != 0 {
 		t.Fatalf("expected valid password, got missing: %v", missing)
 	}
-	if missing := ValidatePassword(DefaultPassword, true); len(missing) != 1 || missing[0] != "default_password" {
-		t.Fatalf("expected default password rejection, got: %v", missing)
-	}
-	if missing := ValidatePassword("short1", true); len(missing) != 2 {
+	if missing := ValidatePassword("short1"); len(missing) != 2 {
 		t.Fatalf("expected min_length and uppercase missing, got: %v", missing)
 	}
-	if msg := FormatPasswordError([]string{"min_length", "default_password"}); !strings.Contains(msg, DefaultPassword) {
+	if msg := FormatPasswordError([]string{"min_length", "uppercase"}); !strings.Contains(msg, "大写字母") {
 		t.Fatalf("unexpected formatted message: %s", msg)
 	}
 }
@@ -61,76 +58,76 @@ func TestSessionTokenLifecycle(t *testing.T) {
 	}
 }
 
-func TestStoreDefaultInitChangeAndRevoke(t *testing.T) {
+func TestStoreFailClosedSetRevokeAndClear(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 
-	store, created, err := Open(statePath)
+	store, err := Open(statePath)
 	if err != nil {
 		t.Fatalf("Open initial failed: %v", err)
 	}
-	if !created {
-		t.Fatal("expected created=true on first run")
+	if store.HasPassword() {
+		t.Fatal("expected HasPassword=false initially (fail-closed)")
 	}
-	if !store.MustChangePassword() {
-		t.Fatal("expected MustChangePassword=true initially")
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("expected state.json not to be created before password is set")
 	}
-	if !store.VerifyPassword(DefaultPassword) {
-		t.Fatal("expected default password Admin1984 to verify")
+	if store.VerifyPassword("anything123A") {
+		t.Fatal("expected VerifyPassword=false when unconfigured")
+	}
+	now := time.Now()
+	if store.VerifySession(store.SignSession(time.Hour, now), now) {
+		t.Fatal("expected VerifySession=false when unconfigured")
 	}
 
-	now := time.Now()
-	oldTok := store.SignSession(time.Hour, now)
-	if !store.VerifySession(oldTok, now) {
+	// Weak password rejected.
+	var valErr *PasswordValidationError
+	if err := store.SetPassword("weak"); !errors.As(err, &valErr) {
+		t.Fatalf("expected PasswordValidationError, got %v", err)
+	}
+
+	// Set strong password -> persists state.json.
+	if err := store.SetPassword("NewStrongPass2026"); err != nil {
+		t.Fatalf("SetPassword failed: %v", err)
+	}
+	if !store.HasPassword() || !store.VerifyPassword("NewStrongPass2026") {
+		t.Fatal("expected configured password to verify")
+	}
+	tok1 := store.SignSession(time.Hour, now)
+	if !store.VerifySession(tok1, now) {
 		t.Fatal("expected fresh session to verify")
 	}
 
-	// Reject keeping Admin1984 as new password.
-	var valErr *PasswordValidationError
-	if err := store.ChangePassword(DefaultPassword); !errors.As(err, &valErr) {
-		t.Fatalf("expected PasswordValidationError for default password, got %v", err)
-	}
-
-	// Change to strong password.
-	if err := store.ChangePassword("NewStrongPass2026"); err != nil {
-		t.Fatalf("ChangePassword failed: %v", err)
-	}
-	if store.MustChangePassword() {
-		t.Fatal("expected MustChangePassword=false after password change")
-	}
-	if store.VerifySession(oldTok, now) {
-		t.Fatal("expected old session to be revoked after password change")
-	}
-	if !store.VerifyPassword("NewStrongPass2026") || store.VerifyPassword(DefaultPassword) {
-		t.Fatal("password state mismatch after change")
-	}
-
 	// Reload from disk and verify durability.
-	reloaded, created2, err := Open(statePath)
+	reloaded, err := Open(statePath)
 	if err != nil {
 		t.Fatalf("Open reload failed: %v", err)
 	}
-	if created2 || reloaded.MustChangePassword() || !reloaded.VerifyPassword("NewStrongPass2026") {
+	if !reloaded.HasPassword() || !reloaded.VerifyPassword("NewStrongPass2026") || !reloaded.VerifySession(tok1, now) {
 		t.Fatal("reloaded state did not match persisted values")
 	}
 
-	// RevokeSessions rotates secret without altering password.
-	tok2 := reloaded.SignSession(time.Hour, now)
+	// RevokeSessions rotates secret without removing password.
 	if err := reloaded.RevokeSessions(); err != nil {
 		t.Fatalf("RevokeSessions failed: %v", err)
 	}
-	if reloaded.VerifySession(tok2, now) {
-		t.Fatal("expected session invalidated after RevokeSessions")
+	if reloaded.VerifySession(tok1, now) {
+		t.Fatal("expected old session invalidated after RevokeSessions")
 	}
 	if !reloaded.VerifyPassword("NewStrongPass2026") {
 		t.Fatal("expected password unchanged after RevokeSessions")
 	}
 
-	// ResetToDefault restores Admin1984 and MustChangePassword=true.
-	if err := reloaded.ResetToDefault(); err != nil {
-		t.Fatalf("ResetToDefault failed: %v", err)
+	// ClearPassword disables remote access and persists cleared state.
+	tok2 := reloaded.SignSession(time.Hour, now)
+	if err := reloaded.ClearPassword(); err != nil {
+		t.Fatalf("ClearPassword failed: %v", err)
 	}
-	if !reloaded.MustChangePassword() || !reloaded.VerifyPassword(DefaultPassword) {
-		t.Fatal("ResetToDefault did not restore default password")
+	if reloaded.HasPassword() || reloaded.VerifySession(tok2, now) {
+		t.Fatal("expected remote access disabled after ClearPassword")
+	}
+	reloaded2, err := Open(statePath)
+	if err != nil || reloaded2.HasPassword() {
+		t.Fatalf("expected cleared state persisted, err=%v", err)
 	}
 }
 
@@ -139,7 +136,7 @@ func TestStoreCorruptFileFailsLoudly(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{bad-json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := Open(path); err == nil {
+	if _, err := Open(path); err == nil {
 		t.Fatal("expected error for corrupt state.json")
 	}
 }

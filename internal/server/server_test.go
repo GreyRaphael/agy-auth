@@ -41,7 +41,7 @@ func newTestEnv(t *testing.T, backendHandler http.HandlerFunc) (*Handler, *auth.
 	t.Cleanup(backend.Close)
 	port := backend.Listener.Addr().(*net.TCPAddr).Port
 
-	store, _, err := auth.Open(filepath.Join(t.TempDir(), "state.json"))
+	store, err := auth.Open(filepath.Join(t.TempDir(), "state.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +58,13 @@ func newTestEnv(t *testing.T, backendHandler http.HandlerFunc) (*Handler, *auth.
 	return New(cfg, store, limiter, mh), store, mh, port
 }
 
+func newLocalReq(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.RemoteAddr = "127.0.0.1:51234"
+	req.Host = "localhost:4400"
+	return req
+}
+
 func newRemoteReq(method, target string, body io.Reader) *http.Request {
 	req := httptest.NewRequest(method, target, body)
 	req.RemoteAddr = "127.0.0.1:54321"
@@ -66,6 +73,49 @@ func newRemoteReq(method, target string, body io.Reader) *http.Request {
 	req.Header.Set("X-Forwarded-Host", "agy-hlwj.gewei.fun:8443")
 	req.Header.Set("X-Forwarded-Proto", "https")
 	return req
+}
+
+func TestFailClosedWhenUnconfiguredAndLocalOnlyAdmin(t *testing.T) {
+	h, _, _, _ := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Remote GET / returns 503 unconfigured page.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newRemoteReq(http.MethodGet, "https://agy-hlwj.gewei.fun:8443/", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "尚未设置远程访问密码") {
+		t.Fatalf("expected 503 unconfigured page, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// Remote API & WS upgrade return 403.
+	recAPI := httptest.NewRecorder()
+	h.ServeHTTP(recAPI, newRemoteReq(http.MethodPost, "https://agy-hlwj.gewei.fun:8443/auth", strings.NewReader("{}")))
+	if recAPI.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unconfigured remote API, got %d", recAPI.Code)
+	}
+
+	wsReq := newRemoteReq(http.MethodGet, "https://agy-hlwj.gewei.fun:8443/ws", nil)
+	wsReq.Header.Set("Connection", "Upgrade")
+	wsReq.Header.Set("Upgrade", "websocket")
+	recWS := httptest.NewRecorder()
+	h.ServeHTTP(recWS, wsReq)
+	if recWS.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unconfigured remote WS, got %d", recWS.Code)
+	}
+
+	// Remote access to /_agy_auth/password, /revoke, /clear must always be rejected with 403.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, passwordPath},
+		{http.MethodPost, passwordPath},
+		{http.MethodPost, revokePath},
+		{http.MethodPost, clearPath},
+	} {
+		recAdmin := httptest.NewRecorder()
+		h.ServeHTTP(recAdmin, newRemoteReq(tc.method, "https://agy-hlwj.gewei.fun:8443"+tc.path, nil))
+		if recAdmin.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for remote %s %s, got %d", tc.method, tc.path, recAdmin.Code)
+		}
+	}
 }
 
 func TestLoopbackDirectBypassAndTokenBridge(t *testing.T) {
@@ -79,22 +129,16 @@ func TestLoopbackDirectBypassAndTokenBridge(t *testing.T) {
 		_, _ = w.Write([]byte("hub-ok"))
 	})
 
-	// 1. Pure localhost direct GET / without boot cookie redirects to /_agy_auth/enter (no password!).
-	req := httptest.NewRequest(http.MethodGet, "http://localhost:4400/", nil)
-	req.RemoteAddr = "127.0.0.1:51234"
-	req.Host = "localhost:4400"
+	// 1. Pure localhost direct GET / without boot cookie redirects to /_agy_auth/enter (even when unconfigured!).
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	h.ServeHTTP(rec, newLocalReq(http.MethodGet, "http://localhost:4400/", nil))
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/_agy_auth/enter?next=%2F" {
 		t.Fatalf("expected redirect to enter, got %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 
 	// 2. GET /_agy_auth/enter sets agy_boot cookie and serves JS jump to /#t=<token>.
-	reqEnter := httptest.NewRequest(http.MethodGet, "http://localhost:4400/_agy_auth/enter?next=%2F", nil)
-	reqEnter.RemoteAddr = "127.0.0.1:51234"
-	reqEnter.Host = "localhost:4400"
 	recEnter := httptest.NewRecorder()
-	h.ServeHTTP(recEnter, reqEnter)
+	h.ServeHTTP(recEnter, newLocalReq(http.MethodGet, "http://localhost:4400/_agy_auth/enter?next=%2F", nil))
 	if recEnter.Code != http.StatusOK || !strings.Contains(recEnter.Body.String(), "/#t=0ae7674fdca18828eabcb8e01cb66856") {
 		t.Fatalf("unexpected enter response: %d %q", recEnter.Code, recEnter.Body.String())
 	}
@@ -109,9 +153,7 @@ func TestLoopbackDirectBypassAndTokenBridge(t *testing.T) {
 	}
 
 	// 3. Subsequent GET / with boot cookie proxies cleanly and strips agy_boot cookie.
-	reqProxy := httptest.NewRequest(http.MethodGet, "http://localhost:4400/", nil)
-	reqProxy.RemoteAddr = "127.0.0.1:51234"
-	reqProxy.Host = "localhost:4400"
+	reqProxy := newLocalReq(http.MethodGet, "http://localhost:4400/", nil)
 	reqProxy.Header.Set("Origin", "http://localhost:4400")
 	reqProxy.AddCookie(bootC)
 	reqProxy.AddCookie(&http.Cookie{Name: "ls_csrf", Value: "keepme"})
@@ -128,7 +170,7 @@ func TestLoopbackDirectBypassAndTokenBridge(t *testing.T) {
 	}
 }
 
-func TestRemoteMandatoryPasswordChangeFlowAndProxyRewrite(t *testing.T) {
+func TestLocalSetPasswordRemoteLoginProxyAndClear(t *testing.T) {
 	var seenHost, seenOrigin, seenReferer, seenXFP, seenCookie string
 	h, _, mh, port := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		seenHost = r.Host
@@ -140,28 +182,42 @@ func TestRemoteMandatoryPasswordChangeFlowAndProxyRewrite(t *testing.T) {
 		_, _ = w.Write([]byte("backend-ok"))
 	})
 
-	// 1. Unauthenticated remote GET / redirects to login; API returns 401.
+	// 1. Configure remote password from localhost management page.
+	pwForm := url.Values{"new_password": {"MyNewPass2026"}, "confirm_password": {"MyNewPass2026"}}
+	reqSet := newLocalReq(http.MethodPost, "http://localhost:4400/_agy_auth/password", strings.NewReader(pwForm.Encode()))
+	reqSet.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqSet.Header.Set("Origin", "http://localhost:4400")
+	recSet := httptest.NewRecorder()
+	h.ServeHTTP(recSet, reqSet)
+	if recSet.Code != http.StatusFound || recSet.Header().Get("Location") != passwordPath+"?notice=saved" {
+		t.Fatalf("expected redirect to saved notice, got %d %q", recSet.Code, recSet.Header().Get("Location"))
+	}
+
+	// 2. Unauthenticated remote GET / redirects to login; API & WS return 401.
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, newRemoteReq(http.MethodGet, "https://agy-hlwj.gewei.fun:8443/", nil))
 	if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), loginPath) {
 		t.Fatalf("expected login redirect, got %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 
-	recAPI := httptest.NewRecorder()
-	h.ServeHTTP(recAPI, newRemoteReq(http.MethodPost, "https://agy-hlwj.gewei.fun:8443/auth", strings.NewReader("{}")))
-	if recAPI.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on unauthenticated POST /auth, got %d", recAPI.Code)
+	wsReq := newRemoteReq(http.MethodGet, "https://agy-hlwj.gewei.fun:8443/ws", nil)
+	wsReq.Header.Set("Connection", "Upgrade")
+	wsReq.Header.Set("Upgrade", "websocket")
+	recWS := httptest.NewRecorder()
+	h.ServeHTTP(recWS, wsReq)
+	if recWS.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated remote WS, got %d", recWS.Code)
 	}
 
-	// 2. Login with default password Admin1984 -> forced redirect to /_agy_auth/password.
-	form := url.Values{"password": {auth.DefaultPassword}, "next": {"/"}}
-	reqLogin := newRemoteReq(http.MethodPost, "https://agy-hlwj.gewei.fun:8443/_agy_auth/login", strings.NewReader(form.Encode()))
+	// 3. Remote login with configured password -> issues Secure+HttpOnly cookie and redirects to /.
+	loginForm := url.Values{"password": {"MyNewPass2026"}, "next": {"/"}}
+	reqLogin := newRemoteReq(http.MethodPost, "https://agy-hlwj.gewei.fun:8443/_agy_auth/login", strings.NewReader(loginForm.Encode()))
 	reqLogin.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	reqLogin.Header.Set("Origin", "https://agy-hlwj.gewei.fun:8443")
 	recLogin := httptest.NewRecorder()
 	h.ServeHTTP(recLogin, reqLogin)
-	if recLogin.Code != http.StatusFound || recLogin.Header().Get("Location") != passwordPath {
-		t.Fatalf("expected forced redirect to password page, got %d %q", recLogin.Code, recLogin.Header().Get("Location"))
+	if recLogin.Code != http.StatusFound || recLogin.Header().Get("Location") != "/" {
+		t.Fatalf("expected redirect to /, got %d %q", recLogin.Code, recLogin.Header().Get("Location"))
 	}
 	var sessCookie *http.Cookie
 	for _, c := range recLogin.Result().Cookies() {
@@ -173,62 +229,11 @@ func TestRemoteMandatoryPasswordChangeFlowAndProxyRewrite(t *testing.T) {
 		t.Fatalf("expected Secure+HttpOnly session cookie, got %+v", sessCookie)
 	}
 
-	// 3. While still on default password, remote GET / and API/WS MUST be blocked!
-	reqBypass := newRemoteReq(http.MethodGet, "https://agy-hlwj.gewei.fun:8443/", nil)
-	reqBypass.AddCookie(sessCookie)
-	recBypass := httptest.NewRecorder()
-	h.ServeHTTP(recBypass, reqBypass)
-	if recBypass.Code != http.StatusFound || recBypass.Header().Get("Location") != passwordPath {
-		t.Fatalf("expected forced redirect back to password page, got %d %q", recBypass.Code, recBypass.Header().Get("Location"))
-	}
-
-	reqBypassAPI := newRemoteReq(http.MethodPost, "https://agy-hlwj.gewei.fun:8443/auth", strings.NewReader("{}"))
-	reqBypassAPI.AddCookie(sessCookie)
-	recBypassAPI := httptest.NewRecorder()
-	h.ServeHTTP(recBypassAPI, reqBypassAPI)
-	if recBypassAPI.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for API while default password unchanged, got %d", recBypassAPI.Code)
-	}
-
-	// 4. Change password on /_agy_auth/password -> rotates cookie and redirects to /.
-	pwForm := url.Values{
-		"current_password": {auth.DefaultPassword},
-		"new_password":     {"MyNewPass2026"},
-		"confirm_password": {"MyNewPass2026"},
-	}
-	reqPW := newRemoteReq(http.MethodPost, "https://agy-hlwj.gewei.fun:8443/_agy_auth/password", strings.NewReader(pwForm.Encode()))
-	reqPW.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	reqPW.Header.Set("Origin", "https://agy-hlwj.gewei.fun:8443")
-	reqPW.AddCookie(sessCookie)
-	recPW := httptest.NewRecorder()
-	h.ServeHTTP(recPW, reqPW)
-	if recPW.Code != http.StatusFound || recPW.Header().Get("Location") != "/" {
-		t.Fatalf("expected redirect to / after password change, got %d %q", recPW.Code, recPW.Header().Get("Location"))
-	}
-	var newSessCookie *http.Cookie
-	for _, c := range recPW.Result().Cookies() {
-		if c.Name == sessionCookie {
-			newSessCookie = c
-		}
-	}
-	if newSessCookie == nil || newSessCookie.Value == sessCookie.Value {
-		t.Fatal("expected rotated session cookie after password change")
-	}
-
-	// 5. Old session cookie must now be rejected.
-	reqOld := newRemoteReq(http.MethodPost, "https://agy-hlwj.gewei.fun:8443/auth", strings.NewReader("{}"))
-	reqOld.AddCookie(sessCookie)
-	recOld := httptest.NewRecorder()
-	h.ServeHTTP(recOld, reqOld)
-	if recOld.Code != http.StatusUnauthorized {
-		t.Fatalf("expected old session rejected with 401, got %d", recOld.Code)
-	}
-
-	// 6. Authenticated POST /auth with new cookie reaches backend with localhost Origin/Host/Referer.
+	// 4. Authenticated POST /auth reaches backend with rewritten localhost headers.
 	reqAuth := newRemoteReq(http.MethodPost, "https://agy-hlwj.gewei.fun:8443/auth", strings.NewReader(`{"token":"x"}`))
 	reqAuth.Header.Set("Origin", "https://agy-hlwj.gewei.fun:8443")
 	reqAuth.Header.Set("Referer", "https://agy-hlwj.gewei.fun:8443/")
-	reqAuth.AddCookie(newSessCookie)
+	reqAuth.AddCookie(sessCookie)
 	reqAuth.AddCookie(&http.Cookie{Name: "hub_csrf", Value: "abc"})
 	recAuth := httptest.NewRecorder()
 	h.ServeHTTP(recAuth, reqAuth)
@@ -243,24 +248,56 @@ func TestRemoteMandatoryPasswordChangeFlowAndProxyRewrite(t *testing.T) {
 			seenHost, seenOrigin, seenReferer, seenXFP, seenCookie)
 	}
 
-	// 7. Simulated agy --hub restart (new BootID + Token): remote browser with same session cookie
-	// automatically gets redirected to /_agy_auth/enter to pick up the new token!
+	// 5. After hub restart (new BootID), existing session cookie re-syncs automatically via /_agy_auth/enter.
 	mh.Set(hub.Snapshot{Port: port, Token: "newtoken9999", BootID: "boot-2222", Ready: true})
-	reqAfterRestart := newRemoteReq(http.MethodGet, "https://agy-hlwj.gewei.fun:8443/", nil)
-	reqAfterRestart.AddCookie(newSessCookie)
-	reqAfterRestart.AddCookie(&http.Cookie{Name: bootCookie, Value: "boot-1111"})
-	recAfterRestart := httptest.NewRecorder()
-	h.ServeHTTP(recAfterRestart, reqAfterRestart)
-	if recAfterRestart.Code != http.StatusFound || recAfterRestart.Header().Get("Location") != "/_agy_auth/enter?next=%2F" {
-		t.Fatalf("expected re-sync redirect after hub restart, got %d %q", recAfterRestart.Code, recAfterRestart.Header().Get("Location"))
+	reqRestart := newRemoteReq(http.MethodGet, "https://agy-hlwj.gewei.fun:8443/", nil)
+	reqRestart.AddCookie(sessCookie)
+	reqRestart.AddCookie(&http.Cookie{Name: bootCookie, Value: "boot-1111"})
+	recRestart := httptest.NewRecorder()
+	h.ServeHTTP(recRestart, reqRestart)
+	if recRestart.Code != http.StatusFound || recRestart.Header().Get("Location") != "/_agy_auth/enter?next=%2F" {
+		t.Fatalf("expected re-sync redirect after restart, got %d %q", recRestart.Code, recRestart.Header().Get("Location"))
+	}
+
+	// 6. Local revoke immediately invalidates the remote session cookie.
+	reqRevoke := newLocalReq(http.MethodPost, "http://localhost:4400/_agy_auth/revoke", nil)
+	reqRevoke.Header.Set("Origin", "http://localhost:4400")
+	recRevoke := httptest.NewRecorder()
+	h.ServeHTTP(recRevoke, reqRevoke)
+	if recRevoke.Code != http.StatusFound {
+		t.Fatalf("expected 302 from local revoke, got %d", recRevoke.Code)
+	}
+	reqAfterRevoke := newRemoteReq(http.MethodPost, "https://agy-hlwj.gewei.fun:8443/auth", strings.NewReader("{}"))
+	reqAfterRevoke.AddCookie(sessCookie)
+	recAfterRevoke := httptest.NewRecorder()
+	h.ServeHTTP(recAfterRevoke, reqAfterRevoke)
+	if recAfterRevoke.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after revoke, got %d", recAfterRevoke.Code)
+	}
+
+	// 7. Local clear disables remote access completely (503).
+	reqClear := newLocalReq(http.MethodPost, "http://localhost:4400/_agy_auth/clear", nil)
+	reqClear.Header.Set("Origin", "http://localhost:4400")
+	recClear := httptest.NewRecorder()
+	h.ServeHTTP(recClear, reqClear)
+	if recClear.Code != http.StatusFound {
+		t.Fatalf("expected 302 from local clear, got %d", recClear.Code)
+	}
+	recAfterClear := httptest.NewRecorder()
+	h.ServeHTTP(recAfterClear, newRemoteReq(http.MethodGet, "https://agy-hlwj.gewei.fun:8443/", nil))
+	if recAfterClear.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 after clearing password, got %d", recAfterClear.Code)
 	}
 }
 
 func TestCrossSitePostRejected(t *testing.T) {
-	h, _, _, _ := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+	h, store, _, _ := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	form := url.Values{"password": {auth.DefaultPassword}}
+	if err := store.SetPassword("StrongPass2026"); err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"password": {"StrongPass2026"}}
 	req := newRemoteReq(http.MethodPost, "https://agy-hlwj.gewei.fun:8443/_agy_auth/login", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
@@ -268,40 +305,5 @@ func TestCrossSitePostRejected(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-site POST, got %d", rec.Code)
-	}
-}
-
-func TestWebSocketUpgradeRequiresAuthAndPasswordChange(t *testing.T) {
-	h, store, _, _ := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusSwitchingProtocols)
-	})
-
-	wsReq := newRemoteReq(http.MethodGet, "https://agy-hlwj.gewei.fun:8443/ws", nil)
-	wsReq.Header.Set("Connection", "Upgrade")
-	wsReq.Header.Set("Upgrade", "websocket")
-
-	// Unauthenticated WS upgrade -> 401 (never redirects to HTML login).
-	rec1 := httptest.NewRecorder()
-	h.ServeHTTP(rec1, wsReq.Clone(wsReq.Context()))
-	if rec1.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for unauthenticated WS upgrade, got %d", rec1.Code)
-	}
-
-	// Authenticated with default password unchanged -> 403 (must change password first).
-	tokDefault := store.SignSession(time.Hour, time.Now())
-	wsReq2 := wsReq.Clone(wsReq.Context())
-	wsReq2.AddCookie(&http.Cookie{Name: sessionCookie, Value: tokDefault})
-	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, wsReq2)
-	if rec2.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for WS upgrade while default password active, got %d", rec2.Code)
-	}
-
-	// After changing password, unauthenticated old token -> 401, new token -> allowed.
-	if err := store.ChangePassword("WsStrongPass2026"); err != nil {
-		t.Fatal(err)
-	}
-	if !store.VerifySession(store.SignSession(time.Hour, time.Now()), time.Now()) {
-		t.Fatal("expected new session valid")
 	}
 }

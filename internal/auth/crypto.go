@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	DefaultPassword   = "Admin1984"
 	MinPasswordLength = 8
 	MaxPasswordLength = 128
 
@@ -27,11 +26,14 @@ const (
 	scryptKeyLen = 32
 	saltBytes    = 16
 	hashPrefix   = "scrypt"
+
+	// dummyHash equalizes verification latency when no password is configured yet.
+	dummyHash = "scrypt$16384$8$1$YWd5LWF1dGgtZHVtbXktMA$W3USmjhCaE4eGIz2YBjZUyhKU7eNb4eZNI5BoePWoM4"
 )
 
-// ValidatePassword checks password length, character classes, and (optionally)
-// forbids keeping the built-in default password. Password is never trimmed.
-func ValidatePassword(password string, rejectDefault bool) []string {
+// ValidatePassword checks length bounds and uppercase, lowercase, and digit rules.
+// Passwords are never trimmed.
+func ValidatePassword(password string) []string {
 	var missing []string
 	if len(password) < MinPasswordLength {
 		missing = append(missing, "min_length")
@@ -59,13 +61,10 @@ func ValidatePassword(password string, rejectDefault bool) []string {
 	if !hasDigit {
 		missing = append(missing, "digit")
 	}
-	if rejectDefault && password == DefaultPassword {
-		missing = append(missing, "default_password")
-	}
 	return missing
 }
 
-// FormatPasswordError turns rule identifiers returned by ValidatePassword into a readable Chinese message.
+// FormatPasswordError turns rule identifiers returned by ValidatePassword into a Chinese message.
 func FormatPasswordError(missing []string) string {
 	var parts []string
 	for _, rule := range missing {
@@ -80,14 +79,12 @@ func FormatPasswordError(missing []string) string {
 			parts = append(parts, "包含小写字母")
 		case "digit":
 			parts = append(parts, "包含数字")
-		case "default_password":
-			parts = append(parts, "不能继续使用默认密码 "+DefaultPassword)
 		}
 	}
 	if len(parts) == 0 {
 		return ""
 	}
-	return "新密码不符合要求：" + strings.Join(parts, "、") + "。"
+	return "密码不符合要求：" + strings.Join(parts, "、") + "。"
 }
 
 // GenerateRandomToken returns a URL-safe base64 string backed by n cryptographically random bytes.
