@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches main.go version
+        shell: bash
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          code_version="$(sed -n 's/^var version = "\([^"]*\)"/\1/p' main.go | head -n1 | tr -d '\r')"
+          if [ "$tag_version" != "$code_version" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} (${tag_version}) does not match main.go version (${code_version})"
+            exit 1
+          fi
+
+      - name: Verify CHANGELOG and release notes cover this version
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          escaped="${version//./\\.}"
+          pattern="^##+ \\[?${escaped}\\]?([^0-9.]|$)"
+          for file in CHANGELOG.md .github/release-notes.md; do
+            if ! grep -Eq "$pattern" "$file"; then
+              echo "::error::${file} does not contain a heading for version ${version}"
+              exit 1
+            fi
+          done
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Cross-platform vet & unit tests
+        shell: bash
+        run: |
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          ldflags="-s -w -X main.version=${version}"
+
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "${ldflags}" -o dist/agy-auth-windows-amd64.exe .
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "${ldflags}" -o dist/agy-auth-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags "${ldflags}" -o dist/agy-auth-linux-arm64 .
+
+          ./dist/agy-auth-linux-amd64 --version
+          (cd dist && sha256sum agy-auth-windows-amd64.exe agy-auth-linux-amd64 agy-auth-linux-arm64 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: .github/release-notes.md
+          files: |
+            dist/agy-auth-windows-amd64.exe
+            dist/agy-auth-linux-amd64
+            dist/agy-auth-linux-arm64
+            dist/SHA256SUMS.txt

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.2.0",
+    [string]$Version = "1.0.0",
     [string]$OutDir = "dist"
 )
 
@@ -11,7 +11,8 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $targets = @(
     @{ GOOS = "windows"; GOARCH = "amd64"; Output = "agy-auth-windows-amd64.exe" },
-    @{ GOOS = "linux";   GOARCH = "amd64"; Output = "agy-auth-linux-amd64" }
+    @{ GOOS = "linux";   GOARCH = "amd64"; Output = "agy-auth-linux-amd64" },
+    @{ GOOS = "linux";   GOARCH = "arm64"; Output = "agy-auth-linux-arm64" }
 )
 
 $ldflags = "-s -w -X main.version=$Version"

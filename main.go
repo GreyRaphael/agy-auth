@@ -25,7 +25,7 @@ const (
 	rateLimitWindow      = 60 * time.Second
 )
 
-var version = "0.2.0"
+var version = "1.0.0"
 
 func main() {
 	log.SetFlags(log.Ltime)

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  check:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (Linux)
+        if: runner.os == 'Linux'
+        run: go test -race -count=1 -v ./...
+
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        run: go test -count=1 -v ./...
+
+      - name: Build & Smoke Test
+        shell: bash
+        run: |
+          ext=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then ext=".exe"; fi
+          CGO_ENABLED=0 go build -trimpath -o "./agy-auth${ext}" .
+          "./agy-auth${ext}" --version

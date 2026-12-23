@@ -17,16 +17,19 @@
 
 ## 快速开始
 
-### 1. 编译（Windows & Linux 双平台）
+### 1. 下载或编译（Windows & Linux）
+
+可直接从 [GitHub Releases](https://github.com/GreyRaphael/agy-auth/releases) 下载对应平台的预编译单文件，或在项目根目录自行交叉编译：
 
 ```powershell
-# 在项目根目录一键交叉编译 windows/amd64 与 linux/amd64
+# 在项目根目录一键交叉编译 windows/amd64、linux/amd64 与 linux/arm64
 .\scripts\build.ps1
 ```
 
 产物位于 `dist/`：
 - `dist/agy-auth-windows-amd64.exe`
 - `dist/agy-auth-linux-amd64`
+- `dist/agy-auth-linux-arm64`
 
 ### 2. 启动并在本机配置远程密码
 
